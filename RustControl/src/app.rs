@@ -1535,6 +1535,7 @@ impl PtzApp {
         }
         let builder = egui::ViewportBuilder::default()
             .with_title("PTZ Control — Paramètres")
+            .with_decorations(false)
             .with_inner_size([780.0, 640.0])
             .with_min_inner_size([660.0, 520.0])
             .with_resizable(true)
@@ -1557,16 +1558,57 @@ impl PtzApp {
     }
 
     fn settings_ui(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.editing_binding.is_none() {
+            self.show_settings = false;
+        }
+
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(BG).inner_margin(Margin::same(16)))
+            .frame(
+                Frame::new()
+                    .fill(BG)
+                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .inner_margin(Margin::same(16)),
+            )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Paramètres").size(22.0).color(TEXT).strong());
-                    ui.label(RichText::new("PTZ Control · Rust Edition").size(11.0).color(MUTED));
+                    let title_resp = ui.add(
+                        egui::Label::new(
+                            RichText::new("Paramètres").size(22.0).color(TEXT).strong(),
+                        )
+                        .sense(Sense::click_and_drag()),
+                    );
+                    if title_resp.drag_started() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+
+                    let sub_resp = ui.add(
+                        egui::Label::new(
+                            RichText::new("PTZ Control · Rust Edition")
+                                .size(11.0)
+                                .color(MUTED),
+                        )
+                        .sense(Sense::click_and_drag()),
+                    );
+                    if sub_resp.drag_started() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if compact_button(ui, "Fermer", Vec2::new(78.0, 28.0), CARD, MUTED).clicked()
                         {
                             self.show_settings = false;
+                        }
+
+                        // Remaining space between header title and "Fermer" button is draggable
+                        let avail = ui.available_size_before_wrap();
+                        if avail.x > 8.0 {
+                            let (_, drag) = ui.allocate_exact_size(
+                                Vec2::new(avail.x, 28.0),
+                                Sense::click_and_drag(),
+                            );
+                            if drag.drag_started() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                            }
                         }
                     });
                 });
