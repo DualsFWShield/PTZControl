@@ -396,6 +396,72 @@ impl Camera {
         Ok(())
     }
 
+    pub fn start_pan(&self, direction: i32) -> Result<()> {
+        if direction == 0 {
+            return self.stop_motion();
+        }
+        let direction = direction.signum();
+        if self.use_logitech_motion {
+            if let Some(node) = self.nodes.peripheral {
+                let value = ((direction as i8 as u8) as u32) << 8;
+                return self.set_xu(
+                    XU_PERIPHERAL_CONTROL,
+                    node,
+                    XU_PERIPHERAL_PANTILT_RELATIVE_CONTROL,
+                    value,
+                );
+            }
+        }
+        if let Some(camera) = &self.camera {
+            unsafe {
+                if self.mechanical_pan_tilt {
+                    camera.Set(KSPROPERTY_CAMERACONTROL_PAN_RELATIVE, direction, 0)?;
+                } else if let Some(range) = self.pan_range {
+                    let mut value = 0;
+                    let mut flags = 0;
+                    if camera.Get(CameraControl_Pan.0, &mut value, &mut flags).is_ok() {
+                        value = range.clamp(value + direction);
+                        camera.Set(CameraControl_Pan.0, value, flags)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn start_tilt(&self, direction: i32) -> Result<()> {
+        if direction == 0 {
+            return self.stop_motion();
+        }
+        let direction = direction.signum();
+        if self.use_logitech_motion {
+            if let Some(node) = self.nodes.peripheral {
+                let value = (((-direction as i8 as u8) as u32) << 8) << 16;
+                return self.set_xu(
+                    XU_PERIPHERAL_CONTROL,
+                    node,
+                    XU_PERIPHERAL_PANTILT_RELATIVE_CONTROL,
+                    value,
+                );
+            }
+        }
+        if let Some(camera) = &self.camera {
+            unsafe {
+                if self.mechanical_pan_tilt {
+                    camera.Set(KSPROPERTY_CAMERACONTROL_TILT_RELATIVE, direction, 0)?;
+                } else if let Some(range) = self.tilt_range {
+                    let mut value = 0;
+                    let mut flags = 0;
+                    if camera.Get(CameraControl_Tilt.0, &mut value, &mut flags).is_ok() {
+                        value = range.clamp(value + direction);
+                        camera.Set(CameraControl_Tilt.0, value, flags)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn stop_motion(&self) -> Result<()> {
         if self.use_logitech_motion {
             if let Some(node) = self.nodes.peripheral {
@@ -414,6 +480,18 @@ impl Camera {
             }
         }
         Ok(())
+    }
+
+    pub fn cancel_preset_motion(&self) -> Result<()> {
+        if let Some(node) = self.nodes.peripheral {
+            let _ = self.set_xu(
+                XU_PERIPHERAL_CONTROL,
+                node,
+                XU_PERIPHERAL_PANTILT_MODE_CONTROL,
+                PANTILT_RESET_NOACTION,
+            );
+        }
+        self.stop_motion()
     }
 
     pub fn zoom(&self, direction: i32) -> Result<()> {

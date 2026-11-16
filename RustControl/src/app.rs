@@ -8,7 +8,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, Sense,
+    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Pos2, Rect, RichText, Sense,
     Shape, Stroke, Vec2,
 };
 
@@ -65,6 +65,7 @@ enum HoldAction {
 #[derive(Clone, Copy, Debug)]
 struct HoldState {
     active: bool,
+    continuous: bool,
     next: Instant,
 }
 
@@ -127,6 +128,7 @@ pub struct PtzApp {
     memory_armed: bool,
     memory_deadline: Option<Instant>,
     active_preset: Option<usize>,
+    last_preset_time: Option<Instant>,
     holding: HashMap<HoldAction, HoldState>,
 
     focus: i32,
@@ -210,6 +212,7 @@ impl PtzApp {
             memory_armed: false,
             memory_deadline: None,
             active_preset: None,
+            last_preset_time: None,
             holding: HashMap::new(),
             focus: 0,
             focus_auto: false,
@@ -503,10 +506,30 @@ impl PtzApp {
         self.active_preset = None;
     }
 
+    fn pan_start(&mut self, logical: i32) {
+        let direction = if self.config.axes.invert_pan { -logical } else { logical };
+        if let Some(camera) = self.cameras.get(self.current) {
+            if let Err(err) = camera.start_pan(direction) {
+                self.set_status(err.to_string(), RED);
+            }
+        }
+        self.active_preset = None;
+    }
+
     fn tilt(&mut self, logical: i32) {
         let direction = if self.config.axes.invert_tilt { -logical } else { logical };
         if let Some(camera) = self.cameras.get(self.current) {
             if let Err(err) = camera.tilt(direction) {
+                self.set_status(err.to_string(), RED);
+            }
+        }
+        self.active_preset = None;
+    }
+
+    fn tilt_start(&mut self, logical: i32) {
+        let direction = if self.config.axes.invert_tilt { -logical } else { logical };
+        if let Some(camera) = self.cameras.get(self.current) {
+            if let Err(err) = camera.start_tilt(direction) {
                 self.set_status(err.to_string(), RED);
             }
         }
@@ -530,9 +553,19 @@ impl PtzApp {
     fn home_for(&mut self, camera_index: usize) {
         if let Some(camera) = self.cameras.get(camera_index) {
             let name = camera.info().name.clone();
+            // If the camera is currently in transit, cleanly cancel previous motion before commanding Home
+            if self
+                .last_preset_time
+                .map(|t| t.elapsed() < Duration::from_millis(1800))
+                .unwrap_or(false)
+            {
+                let _ = camera.cancel_preset_motion();
+                std::thread::sleep(Duration::from_millis(50));
+            }
             if let Err(err) = camera.home() {
                 self.set_status(err.to_string(), RED);
             } else {
+                self.last_preset_time = Some(Instant::now());
                 self.set_status(format!("Position d'accueil · {name}"), GREEN);
             }
         }
@@ -566,6 +599,27 @@ impl PtzApp {
         }
         let memory = self.memory_armed;
         if let Some(camera) = self.cameras.get(camera_index) {
+            if !memory {
+                // Ignore redundant rapid double-click on the same preset
+                if self.active_preset == Some(slot)
+                    && self
+                        .last_preset_time
+                        .map(|t| t.elapsed() < Duration::from_millis(800))
+                        .unwrap_or(false)
+                {
+                    return;
+                }
+                // If another preset is still in transit, cleanly cancel it with a short settling pause
+                // to prevent firmware trajectory panic (which leads to the unwanted 180° rotation)
+                if self
+                    .last_preset_time
+                    .map(|t| t.elapsed() < Duration::from_millis(1800))
+                    .unwrap_or(false)
+                {
+                    let _ = camera.cancel_preset_motion();
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
             let result = if memory {
                 camera.save_preset(slot)
             } else {
@@ -576,6 +630,7 @@ impl PtzApp {
                     if memory {
                         self.set_status(format!("Préréglage {} mémorisé", slot + 1), GREEN);
                     } else {
+                        self.last_preset_time = Some(Instant::now());
                         self.set_status(format!("Préréglage {} rappelé", slot + 1), GREEN);
                     }
                 }
@@ -880,14 +935,18 @@ impl PtzApp {
         if !down {
             if let Some(state) = self.holding.get_mut(&action) {
                 if state.active {
+                    let was_continuous = state.continuous;
                     state.active = false;
-                    if matches!(
-                        action,
-                        HoldAction::PanLeft
-                            | HoldAction::PanRight
-                            | HoldAction::PanUp
-                            | HoldAction::PanDown
-                    ) {
+                    state.continuous = false;
+                    if was_continuous
+                        && matches!(
+                            action,
+                            HoldAction::PanLeft
+                                | HoldAction::PanRight
+                                | HoldAction::PanUp
+                                | HoldAction::PanDown
+                        )
+                    {
                         self.stop_motion();
                     }
                 }
@@ -895,20 +954,16 @@ impl PtzApp {
             return;
         }
 
-        let mut trigger = false;
         let state = self.holding.entry(action).or_insert(HoldState {
             active: false,
+            continuous: false,
             next: now,
         });
+
         if !state.active {
             state.active = true;
-            state.next = now + Duration::from_millis(420);
-            trigger = true;
-        } else if now >= state.next {
-            state.next = now + Duration::from_millis(130);
-            trigger = true;
-        }
-        if trigger {
+            state.continuous = false;
+            state.next = now + Duration::from_millis(350);
             match action {
                 HoldAction::PanLeft => self.pan(-1),
                 HoldAction::PanRight => self.pan(1),
@@ -916,6 +971,41 @@ impl PtzApp {
                 HoldAction::PanDown => self.tilt(-1),
                 HoldAction::ZoomIn => self.zoom(1),
                 HoldAction::ZoomOut => self.zoom(-1),
+            }
+        } else if now >= state.next {
+            match action {
+                HoldAction::PanLeft => {
+                    if !state.continuous {
+                        state.continuous = true;
+                        self.pan_start(-1);
+                    }
+                }
+                HoldAction::PanRight => {
+                    if !state.continuous {
+                        state.continuous = true;
+                        self.pan_start(1);
+                    }
+                }
+                HoldAction::PanUp => {
+                    if !state.continuous {
+                        state.continuous = true;
+                        self.tilt_start(1);
+                    }
+                }
+                HoldAction::PanDown => {
+                    if !state.continuous {
+                        state.continuous = true;
+                        self.tilt_start(-1);
+                    }
+                }
+                HoldAction::ZoomIn => {
+                    state.next = now + Duration::from_millis(150);
+                    self.zoom(1);
+                }
+                HoldAction::ZoomOut => {
+                    state.next = now + Duration::from_millis(150);
+                    self.zoom(-1);
+                }
             }
         }
     }
@@ -1216,32 +1306,35 @@ impl PtzApp {
 
             ui.add_space(2.0);
 
-            // 2. Focus Vertical Slider
-            ui.vertical(|ui| {
-                if let Some(range) = self.focus_range() {
-                    let mut display = self.focus_display();
-                    let slider = egui::Slider::new(&mut display, range.min..=(range.max.max(range.min + 1)))
-                        .vertical()
-                        .show_value(false);
-                    let resp = ui
-                        .add_enabled_ui(!self.focus_auto, |ui| {
-                            ui.add_sized(Vec2::new(12.0, total_h), slider)
-                        })
-                        .inner;
-                    if resp.changed() {
-                        self.set_focus_display(display);
-                    }
-                    if self.focus_auto {
-                        resp.on_hover_text("Mise au point: Auto");
-                    } else {
-                        resp.on_hover_text(format!("Mise au point: {}", display));
-                    }
-                } else {
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(12.0, total_h), Sense::hover());
-                    ui.painter().rect_filled(rect, CornerRadius::same(3), CARD);
-                    resp.on_hover_text("Mise au point non prise en charge");
+            // 2. Focus Vertical Slider - strictly sized to total_h (80px), centered with buttons
+            if let Some(range) = self.focus_range() {
+                let mut display = self.focus_display();
+                let resp = custom_focus_slider(
+                    ui,
+                    &mut display,
+                    range.min,
+                    range.max,
+                    !self.focus_auto,
+                    total_h,
+                );
+                if resp.changed() {
+                    self.set_focus_display(display);
                 }
-            });
+                if self.focus_auto {
+                    resp.on_hover_text("Mise au point: Auto (cliquez sur AF pour manuel)");
+                } else {
+                    resp.on_hover_text(format!("Mise au point: {}", display));
+                }
+            } else {
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(14.0, total_h), Sense::hover());
+                let rail_x = rect.center().x;
+                let rail_rect = Rect::from_min_max(
+                    Pos2::new(rail_x - 1.5, rect.top() + 3.0),
+                    Pos2::new(rail_x + 1.5, rect.bottom() - 3.0),
+                );
+                ui.painter().rect_filled(rail_rect, CornerRadius::same(1), BORDER);
+                resp.on_hover_text("Mise au point non prise en charge");
+            }
 
             ui.add_space(3.0);
 
@@ -1597,28 +1690,31 @@ impl PtzApp {
             }
             self.mark_dirty();
         }
-        let mut interval = self.config.general.motor_interval_ms as i32;
-        if ui
-            .add(
-                egui::DragValue::new(&mut interval)
-                    .range(10..=1000)
-                    .suffix(" ms")
-                    .speed(5.0),
-            )
-            .changed()
-        {
-            self.config.general.motor_interval_ms = interval.clamp(10, 1000) as u32;
-            for camera in &mut self.cameras {
-                camera.set_motion_options(
-                    self.config.general.use_logitech_motion,
-                    self.config.general.motor_interval_ms,
-                );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Durée du pas moteur (précision des flèches) :").size(12.0).color(TEXT));
+            let mut interval = self.config.general.motor_interval_ms as i32;
+            if ui
+                .add(
+                    egui::Slider::new(&mut interval, 10..=250)
+                        .suffix(" ms")
+                        .show_value(true),
+                )
+                .changed()
+            {
+                self.config.general.motor_interval_ms = interval.clamp(10, 1000) as u32;
+                for camera in &mut self.cameras {
+                    camera.set_motion_options(
+                        self.config.general.use_logitech_motion,
+                        self.config.general.motor_interval_ms,
+                    );
+                }
+                self.mark_dirty();
             }
-            self.mark_dirty();
-        }
+        });
         ui.label(
             RichText::new(
-                "Astuce : le mode Logitech donne un mouvement plus fluide. Désactivez-le si votre caméra n'expose pas les extensions Logitech.",
+                "Un pas court (20–40 ms) permet un cadrage très précis au clic unitaire sur les flèches. Le maintien prolongé active le déplacement continu.",
             )
             .size(10.5)
             .color(MUTED),
@@ -2422,4 +2518,93 @@ fn modifier_chip(ui: &mut egui::Ui, value: &mut bool, label: &str) {
     if response.clicked() {
         *value = !*value;
     }
+}
+
+fn custom_focus_slider(
+    ui: &mut egui::Ui,
+    value: &mut i32,
+    min: i32,
+    max: i32,
+    enabled: bool,
+    total_h: f32,
+) -> egui::Response {
+    let size = Vec2::new(14.0, total_h);
+    let (rect, mut resp) = ui.allocate_exact_size(
+        size,
+        if enabled { Sense::click_and_drag() } else { Sense::hover() },
+    );
+
+    let handle_h = 8.0_f32;
+    let track_top = rect.top() + handle_h * 0.5 + 2.0;
+    let track_bottom = rect.bottom() - handle_h * 0.5 - 2.0;
+    let track_range = (track_bottom - track_top).max(1.0);
+
+    let span = (max - min).max(1);
+
+    if enabled && (resp.clicked() || resp.dragged()) {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            // Top is max, bottom is min
+            let t = ((track_bottom - pos.y) / track_range).clamp(0.0, 1.0);
+            let new_val = min + (t * span as f32).round() as i32;
+            let clamped = new_val.clamp(min, max);
+            if clamped != *value {
+                *value = clamped;
+                resp.mark_changed();
+            }
+        }
+    }
+
+    // Draw background rail
+    let rail_x = rect.center().x;
+    let rail_rect = Rect::from_min_max(
+        Pos2::new(rail_x - 1.5, rect.top() + 3.0),
+        Pos2::new(rail_x + 1.5, rect.bottom() - 3.0),
+    );
+    ui.painter().rect_filled(rail_rect, CornerRadius::same(1), BORDER);
+
+    // Compute handle center Y
+    let t = ((*value - min) as f32 / span as f32).clamp(0.0, 1.0);
+    let handle_y = track_bottom - t * track_range;
+
+    // Active track fill below handle
+    if enabled {
+        let active_rail = Rect::from_min_max(
+            Pos2::new(rail_x - 1.5, handle_y),
+            Pos2::new(rail_x + 1.5, rect.bottom() - 3.0),
+        );
+        ui.painter().rect_filled(active_rail, CornerRadius::same(1), ACCENT_SOFT);
+    }
+
+    // Draw handle
+    let handle_rect = Rect::from_center_size(
+        Pos2::new(rail_x, handle_y),
+        Vec2::new(12.0, handle_h),
+    );
+    let (fill, border, line_color) = if !enabled {
+        (CARD, BORDER, MUTED)
+    } else if resp.is_pointer_button_down_on() {
+        (ACCENT, ACCENT, TEXT)
+    } else if resp.hovered() {
+        (CARD_HOVER, ACCENT, TEXT)
+    } else {
+        (CARD, ACCENT_SOFT, TEXT)
+    };
+
+    ui.painter().rect(
+        handle_rect,
+        CornerRadius::same(3),
+        fill,
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    // Center notch line
+    ui.painter().line_segment(
+        [
+            Pos2::new(handle_rect.center().x - 3.0, handle_rect.center().y),
+            Pos2::new(handle_rect.center().x + 3.0, handle_rect.center().y),
+        ],
+        Stroke::new(1.0_f32, line_color),
+    );
+
+    resp
 }

@@ -58,7 +58,7 @@ impl Default for General {
             reset_on_start: true,
             guard: true,
             use_logitech_motion: true,
-            motor_interval_ms: 70,
+            motor_interval_ms: 30,
             device_tokens: DEFAULT_DEVICE_TOKENS.iter().map(|s| s.to_string()).collect(),
         }
     }
