@@ -536,6 +536,17 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let _ = DestroyMenu(menu);
 }
 
+pub fn cursor_pos() -> Option<(i32, i32)> {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+}
+
 /// Clamp a window top-left coordinate so the rectangle remains visible on the
 /// nearest monitor's work area.
 pub fn clamp_to_monitor(x: f32, y: f32, width: f32, height: f32) -> (f32, f32) {

@@ -168,6 +168,7 @@ pub struct PtzApp {
     prev_numpad_key: Option<&'static str>,
     focus_slider_rect: Option<Rect>,
     renaming_preset: Option<(usize, String)>,
+    settings_drag_origin: Option<((i32, i32), Pos2)>,
     http_server: Option<HttpApiServer>,
     http_status: Arc<Mutex<StatusSnapshot>>,
     http_error: Option<String>,
@@ -266,6 +267,7 @@ impl PtzApp {
             prev_numpad_key: None,
             focus_slider_rect: None,
             renaming_preset: None,
+            settings_drag_origin: None,
             http_server: None,
             http_status: Arc::new(Mutex::new(StatusSnapshot::default())),
             http_error: None,
@@ -1841,6 +1843,7 @@ impl PtzApp {
 
             let title_lbl = ui.add(
                 egui::Label::new(RichText::new(title_text).size(10.5).color(title_color).strong())
+                    .selectable(false)
                     .sense(Sense::click_and_drag()),
             );
             if title_lbl.drag_started() {
@@ -1958,11 +1961,11 @@ impl PtzApp {
                     ui.painter().circle_filled(c + Vec2::new(0.0, -2.5), 2.5, pin_color);
                     ui.painter().line_segment(
                         [c + Vec2::new(-3.0, 0.5), c + Vec2::new(3.0, 0.5)],
-                        Stroke::new(1.5, pin_color),
+                        Stroke::new(1.5_f32, pin_color),
                     );
                     ui.painter().line_segment(
                         [c + Vec2::new(0.0, 0.5), c + Vec2::new(0.0, 4.5)],
-                        Stroke::new(1.4, pin_color),
+                        Stroke::new(1.4_f32, pin_color),
                     );
                     if pin_resp
                         .on_hover_text(if pinned {
@@ -2503,6 +2506,7 @@ impl PtzApp {
 
     fn settings_viewport(&mut self, ctx: &egui::Context) {
         if !self.show_settings {
+            self.settings_drag_origin = None;
             return;
         }
         let builder = egui::ViewportBuilder::default()
@@ -2523,6 +2527,7 @@ impl PtzApp {
         );
         if close_requested {
             self.show_settings = false;
+            self.settings_drag_origin = None;
         }
         if !self.show_settings && self.editing_binding.is_some() {
             self.cancel_hotkey_edit();
@@ -2534,57 +2539,92 @@ impl PtzApp {
             self.show_settings = false;
         }
 
-        egui::CentralPanel::default()
+        egui::TopBottomPanel::top("settings-titlebar")
             .frame(
                 Frame::new()
-                    .fill(BG)
+                    .fill(PANEL)
                     .stroke(Stroke::new(1.0_f32, BORDER))
-                    .inner_margin(Margin::same(16)),
+                    .inner_margin(Margin::symmetric(14, 10)),
             )
             .show(ctx, |ui| {
+                let mut close_rect = Rect::NOTHING;
                 ui.horizontal(|ui| {
-                    let title_resp = ui.add(
+                    ui.add(
                         egui::Label::new(
-                            RichText::new("Paramètres").size(22.0).color(TEXT).strong(),
+                            RichText::new("Paramètres").size(20.0).color(TEXT).strong(),
                         )
-                        .sense(Sense::click_and_drag()),
+                        .selectable(false),
                     );
-                    if title_resp.drag_started() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                    }
-
-                    let sub_resp = ui.add(
+                    ui.add(
                         egui::Label::new(
                             RichText::new("PTZ Control · Rust Edition")
                                 .size(11.0)
                                 .color(MUTED),
                         )
-                        .sense(Sense::click_and_drag()),
+                        .selectable(false),
                     );
-                    if sub_resp.drag_started() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                    }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if compact_button(ui, "Fermer", Vec2::new(78.0, 28.0), CARD, MUTED).clicked()
-                        {
+                        let close_resp =
+                            compact_button(ui, "Fermer", Vec2::new(78.0, 28.0), CARD, MUTED);
+                        close_rect = close_resp.rect;
+                        if close_resp.clicked() {
                             self.show_settings = false;
-                        }
-
-                        // Remaining space between header title and "Fermer" button is draggable
-                        let avail = ui.available_size_before_wrap();
-                        if avail.x > 8.0 {
-                            let (_, drag) = ui.allocate_exact_size(
-                                Vec2::new(avail.x, 28.0),
-                                Sense::click_and_drag(),
-                            );
-                            if drag.drag_started() {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                            }
                         }
                     });
                 });
-                ui.add_space(8.0);
+
+                let max_rect = ui.max_rect();
+                let right_limit = if close_rect != Rect::NOTHING {
+                    (close_rect.left() - 8.0).max(max_rect.min.x)
+                } else {
+                    max_rect.max.x
+                };
+                let drag_rect = Rect::from_min_max(
+                    max_rect.min,
+                    Pos2::new(right_limit, max_rect.max.y),
+                );
+                let drag_resp = ui.interact(
+                    drag_rect,
+                    ui.id().with("settings-title-drag"),
+                    Sense::click_and_drag(),
+                );
+                if drag_resp.dragged_by(egui::PointerButton::Primary) {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                } else if drag_resp.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                }
+
+                if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                    self.settings_drag_origin = platform::cursor_pos().and_then(|cur| {
+                        ctx.input(|i| i.viewport().outer_rect.map(|r| (cur, r.min)))
+                    });
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                } else if drag_resp.dragged_by(egui::PointerButton::Primary) {
+                    if let Some((start_cur, start_win)) = self.settings_drag_origin {
+                        if let Some(cur) = platform::cursor_pos() {
+                            let ppp = ctx.pixels_per_point().max(0.5);
+                            let dx = (cur.0 - start_cur.0) as f32 / ppp;
+                            let dy = (cur.1 - start_cur.1) as f32 / ppp;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                                Pos2::new(start_win.x + dx, start_win.y + dy),
+                            ));
+                            ctx.request_repaint();
+                        }
+                    }
+                } else if !ctx.input(|i| i.pointer.primary_down()) {
+                    self.settings_drag_origin = None;
+                }
+            });
+
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(BG)
+                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .inner_margin(Margin::symmetric(16, 12)),
+            )
+            .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     for tab in [
                         SettingsTab::General,
