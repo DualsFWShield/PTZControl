@@ -1718,7 +1718,7 @@ impl PtzApp {
         }
         if let (Some(x), Some(y)) = (self.config.window.x, self.config.window.y) {
             let [w, h] = self.target_inner_size();
-            let (cx, cy) = platform::clamp_to_monitor(x, y, w, h);
+            let (cx, cy) = platform::clamp_to_monitor(x, y, w, h, ctx.pixels_per_point());
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(cx, cy)));
         }
         self.position_applied = true;

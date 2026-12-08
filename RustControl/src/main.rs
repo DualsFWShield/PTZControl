@@ -58,12 +58,20 @@ fn main() -> eframe::Result<()> {
             command: options.command.clone(),
         };
         let ok = platform::send_to_running_instance(&message);
-        std::mem::forget(instance_guard);
-        if !ok {
+        if ok {
+            drop(instance_guard);
+            return Ok(());
+        }
+        if options.command.is_some() {
             eprintln!("PTZControl: une instance tourne déjà mais ne répond pas");
+            drop(instance_guard);
             std::process::exit(16);
         }
-        return Ok(());
+        if platform::focus_existing_main_window() {
+            drop(instance_guard);
+            return Ok(());
+        }
+        eprintln!("PTZControl: instance précédente sans fenêtre détectée, démarrage d'une nouvelle fenêtre");
     }
 
     // DirectShow needs a COM apartment on the thread that opens the devices.
@@ -95,8 +103,13 @@ fn main() -> eframe::Result<()> {
         viewport = viewport.with_icon(icon);
     }
     if let (Some(x), Some(y)) = (config.window.x, config.window.y) {
-        let (cx, cy) = platform::clamp_to_monitor(x, y, init_w, init_h);
-        viewport = viewport.with_position([cx, cy]);
+        if x.is_finite()
+            && y.is_finite()
+            && (-10000.0..=10000.0).contains(&x)
+            && (-10000.0..=10000.0).contains(&y)
+        {
+            viewport = viewport.with_position([x, y]);
+        }
     }
 
     let native_options = eframe::NativeOptions {
@@ -118,8 +131,7 @@ fn main() -> eframe::Result<()> {
         }),
     );
 
-    // Keep the single-instance mutex alive for the whole process lifetime.
-    std::mem::forget(instance_guard);
+    drop(instance_guard);
     unsafe {
         use windows::Win32::System::Com::CoUninitialize;
         CoUninitialize();

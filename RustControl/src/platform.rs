@@ -300,7 +300,7 @@ unsafe extern "system" fn wnd_proc(
                         let state = &*state_ptr;
                         if message.activate && message.command.is_none() {
                             let mh = state.main_hwnd.load(Ordering::Relaxed);
-                            if mh != 0 && !IsWindowVisible(HWND(mh as *mut core::ffi::c_void)).as_bool() {
+                            if mh != 0 {
                                 set_window_visible(mh, true);
                             }
                         }
@@ -536,6 +536,18 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let _ = DestroyMenu(menu);
 }
 
+pub fn focus_existing_main_window() -> bool {
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(PCWSTR::null(), w!("PTZ Control")) {
+            if !hwnd.0.is_null() {
+                set_window_visible(hwnd.0 as isize, true);
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn cursor_pos() -> Option<(i32, i32)> {
     unsafe {
         let mut pt = POINT::default();
@@ -547,15 +559,26 @@ pub fn cursor_pos() -> Option<(i32, i32)> {
     }
 }
 
-/// Clamp a window top-left coordinate so the rectangle remains visible on the
-/// nearest monitor's work area.
-pub fn clamp_to_monitor(x: f32, y: f32, width: f32, height: f32) -> (f32, f32) {
+/// Clamp a window top-left coordinate (in logical points) so the rectangle
+/// remains visible on the nearest monitor's work area.
+pub fn clamp_to_monitor(
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    pixels_per_point: f32,
+) -> (f32, f32) {
+    let ppp = pixels_per_point.max(0.5);
+    let px = (x * ppp).round() as i32;
+    let py = (y * ppp).round() as i32;
+    let pw = (width * ppp).round() as i32;
+    let ph = (height * ppp).round() as i32;
     unsafe {
         let rc = RECT {
-            left: x.round() as i32,
-            top: y.round() as i32,
-            right: (x + width).round() as i32,
-            bottom: (y + height).round() as i32,
+            left: px,
+            top: py,
+            right: px + pw,
+            bottom: py + ph,
         };
         let monitor = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {
@@ -564,11 +587,11 @@ pub fn clamp_to_monitor(x: f32, y: f32, width: f32, height: f32) -> (f32, f32) {
         };
         if GetMonitorInfoW(monitor, &mut info).as_bool() {
             let work = info.rcWork;
-            let max_x = (work.right as f32 - width).max(work.left as f32);
-            let max_y = (work.bottom as f32 - height).max(work.top as f32);
+            let max_x = (work.right - pw).max(work.left);
+            let max_y = (work.bottom - ph).max(work.top);
             return (
-                x.clamp(work.left as f32, max_x),
-                y.clamp(work.top as f32, max_y),
+                px.clamp(work.left, max_x) as f32 / ppp,
+                py.clamp(work.top, max_y) as f32 / ppp,
             );
         }
     }
