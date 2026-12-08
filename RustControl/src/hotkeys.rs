@@ -191,6 +191,42 @@ pub fn current_modifiers() -> ModifierState {
     }
 }
 
+/// Poll currently pressed Numpad keys via Windows virtual-key state, since egui
+/// maps Numpad digits to regular `Num0..Num9` or text events.
+pub fn poll_pressed_numpad_key() -> Option<&'static str> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        const NUMPAD_KEYS: &[(i32, &str)] = &[
+            (0x60, "Numpad0"),
+            (0x61, "Numpad1"),
+            (0x62, "Numpad2"),
+            (0x63, "Numpad3"),
+            (0x64, "Numpad4"),
+            (0x65, "Numpad5"),
+            (0x66, "Numpad6"),
+            (0x67, "Numpad7"),
+            (0x68, "Numpad8"),
+            (0x69, "Numpad9"),
+            (0x6A, "NumpadMultiply"),
+            (0x6B, "NumpadAdd"),
+            (0x6D, "NumpadSubtract"),
+            (0x6E, "NumpadDecimal"),
+            (0x6F, "NumpadDivide"),
+        ];
+        for &(vk, name) in NUMPAD_KEYS {
+            if (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 {
+                return Some(name);
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Modifier bits in the format expected by `RegisterHotKey`.
 #[cfg(windows)]
 pub fn modifier_bits(hotkey: &Hotkey) -> u32 {

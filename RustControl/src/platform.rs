@@ -1,34 +1,70 @@
-//! Windows platform glue: single instance, IPC and system-wide hotkeys.
+//! Windows platform glue: single instance, IPC, system-wide hotkeys,
+//! system tray, USB hot-plug, opacity, startup registry, file dialogs, and local HTTP API.
 
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use windows::core::w;
+use serde::Serialize;
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+    CloseHandle, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT,
+    POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
+};
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
 };
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
-    GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
-    SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, MSG, WINDOW_EX_STYLE, WM_APP, WM_CLOSE,
-    WM_COPYDATA, WM_DESTROY, WM_HOTKEY, WNDCLASSW, WS_POPUP,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowLongW,
+    IsWindowVisible, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowLongW, ShowWindow,
+    TrackPopupMenu, TranslateMessage, GWLP_USERDATA, GWL_EXSTYLE, IDI_APPLICATION, LWA_ALPHA,
+    MF_STRING, MSG, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_HOTKEY,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_POPUP,
 };
 
-use crate::cli::{self, RemoteMessage};
+use crate::cli::{self, RemoteAction, RemoteCommand, RemoteMessage};
 use crate::config::{HotkeyBinding, HotkeyId};
 use crate::hotkeys::{key_to_vk, modifier_bits};
 
-const WINDOW_CLASS: windows::core::PCWSTR = w!("PTZControlRustHiddenWindow");
-const WINDOW_TITLE: windows::core::PCWSTR = w!("PTZControlRust");
+const WINDOW_CLASS: PCWSTR = w!("PTZControlRustHiddenWindow");
+const WINDOW_TITLE: PCWSTR = w!("PTZControlRust");
 const WM_RELOAD_HOTKEYS: u32 = WM_APP + 1;
+const WM_TRAYICON: u32 = WM_APP + 2;
+const WM_DEVICECHANGE: u32 = 0x0219;
+const DBT_DEVNODES_CHANGED: usize = 0x0007;
+const DBT_DEVICEARRIVAL: usize = 0x8000;
+const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
+
+const TRAY_ICON_ID: u32 = 1;
+const ID_TRAY_SHOW: usize = 1001;
+const ID_TRAY_SETTINGS: usize = 1002;
+const ID_TRAY_RESCAN: usize = 1003;
+const ID_TRAY_QUIT: usize = 1004;
 
 #[derive(Debug)]
 pub enum PlatformEvent {
@@ -38,6 +74,12 @@ pub enum PlatformEvent {
         target: HotkeyId,
         message: String,
     },
+    DeviceChanged,
+    TrayShow,
+    TrayHide,
+    TraySettings,
+    TrayRescan,
+    TrayQuit,
 }
 
 struct RegisteredHotkey {
@@ -48,6 +90,7 @@ struct RegisteredHotkey {
 struct PlatformState {
     tx: Sender<PlatformEvent>,
     shared: Arc<Mutex<Vec<HotkeyBinding>>>,
+    main_hwnd: Arc<AtomicIsize>,
     registered: Vec<RegisteredHotkey>,
     next_id: i32,
 }
@@ -55,22 +98,28 @@ struct PlatformState {
 pub struct Platform {
     hwnd: isize,
     shared: Arc<Mutex<Vec<HotkeyBinding>>>,
+    main_hwnd: Arc<AtomicIsize>,
+    tx: Sender<PlatformEvent>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Platform {
     pub fn start() -> Result<(Self, Receiver<PlatformEvent>), String> {
         let (tx, rx) = mpsc::channel();
+        let tx_clone = tx.clone();
         let shared = Arc::new(Mutex::new(Vec::new()));
+        let main_hwnd = Arc::new(AtomicIsize::new(0));
         let (ready_tx, ready_rx) = mpsc::channel::<Result<isize, String>>();
         let thread_shared = shared.clone();
+        let thread_main_hwnd = main_hwnd.clone();
 
         let join = thread::Builder::new()
             .name("ptzcontrol-platform".into())
             .spawn(move || {
                 let state = Box::new(PlatformState {
-                    tx,
+                    tx: tx_clone,
                     shared: thread_shared,
+                    main_hwnd: thread_main_hwnd,
                     registered: Vec::new(),
                     next_id: 1,
                 });
@@ -123,6 +172,7 @@ impl Platform {
                         }
                     };
                     set_window_user_data(hwnd, state_ptr);
+                    add_tray_icon(hwnd, hinstance.0);
                     let _ = ready_tx.send(Ok(hwnd.0 as isize));
 
                     let mut msg = MSG::default();
@@ -155,10 +205,20 @@ impl Platform {
             Self {
                 hwnd,
                 shared,
+                main_hwnd,
+                tx,
                 thread: Some(join),
             },
             rx,
         ))
+    }
+
+    pub fn set_main_hwnd(&self, hwnd: isize) {
+        self.main_hwnd.store(hwnd, Ordering::Relaxed);
+    }
+
+    pub fn event_sender(&self) -> Sender<PlatformEvent> {
+        self.tx.clone()
     }
 
     pub fn reload_hotkeys(&self, bindings: Vec<HotkeyBinding>) {
@@ -238,6 +298,12 @@ unsafe extern "system" fn wnd_proc(
                     let state_ptr = get_window_user_data(hwnd);
                     if !state_ptr.is_null() {
                         let state = &*state_ptr;
+                        if message.activate && message.command.is_none() {
+                            let mh = state.main_hwnd.load(Ordering::Relaxed);
+                            if mh != 0 && !IsWindowVisible(HWND(mh as *mut core::ffi::c_void)).as_bool() {
+                                set_window_visible(mh, true);
+                            }
+                        }
                         let _ = state.tx.send(PlatformEvent::Message(message));
                     }
                 }
@@ -251,11 +317,70 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_TRAYICON => {
+            let event = lparam.0 as u32;
+            if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
+                let state_ptr = get_window_user_data(hwnd);
+                if !state_ptr.is_null() {
+                    toggle_main_visibility(&*state_ptr);
+                }
+            } else if event == WM_RBUTTONUP {
+                show_tray_menu(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let cmd = (wparam.0 & 0xFFFF) as usize;
+            let state_ptr = get_window_user_data(hwnd);
+            if !state_ptr.is_null() {
+                let state = &*state_ptr;
+                match cmd {
+                    ID_TRAY_SHOW => toggle_main_visibility(state),
+                    ID_TRAY_SETTINGS => {
+                        let mh = state.main_hwnd.load(Ordering::Relaxed);
+                        if mh != 0 && !IsWindowVisible(HWND(mh as *mut core::ffi::c_void)).as_bool() {
+                            set_window_visible(mh, true);
+                        }
+                        let _ = state.tx.send(PlatformEvent::TraySettings);
+                    }
+                    ID_TRAY_RESCAN => {
+                        let _ = state.tx.send(PlatformEvent::TrayRescan);
+                    }
+                    ID_TRAY_QUIT => {
+                        let mh = state.main_hwnd.load(Ordering::Relaxed);
+                        if mh != 0 {
+                            let _ = PostMessageW(
+                                HWND(mh as *mut core::ffi::c_void),
+                                WM_CLOSE,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                        let _ = state.tx.send(PlatformEvent::TrayQuit);
+                    }
+                    _ => {}
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DEVICECHANGE => {
+            if matches!(
+                wparam.0,
+                DBT_DEVNODES_CHANGED | DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE
+            ) {
+                let state_ptr = get_window_user_data(hwnd);
+                if !state_ptr.is_null() {
+                    let _ = (&*state_ptr).tx.send(PlatformEvent::DeviceChanged);
+                }
+            }
+            LRESULT(1)
+        }
         WM_CLOSE => {
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
+            remove_tray_icon(hwnd);
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -349,4 +474,419 @@ pub fn send_to_running_instance(message: &RemoteMessage) -> bool {
         );
         result.0 == 1
     }
+}
+
+unsafe fn add_tray_icon(hwnd: HWND, hinstance: *mut core::ffi::c_void) {
+    let icon = LoadIconW(
+        windows::Win32::Foundation::HINSTANCE(hinstance),
+        PCWSTR(1 as *const u16),
+    )
+    .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+    .unwrap_or_default();
+
+    let mut sz_tip = [0u16; 128];
+    let tip: Vec<u16> = "PTZControl\0".encode_utf16().collect();
+    let len = tip.len().min(sz_tip.len());
+    sz_tip[..len].copy_from_slice(&tip[..len]);
+
+    let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_TRAYICON,
+        hIcon: icon,
+        szTip: sz_tip,
+        ..Default::default()
+    };
+    let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+}
+
+unsafe fn remove_tray_icon(hwnd: HWND) {
+    let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        ..Default::default()
+    };
+    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+}
+
+unsafe fn show_tray_menu(hwnd: HWND) {
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+    let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW, w!("Afficher / Masquer"));
+    let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_SETTINGS, w!("Paramètres"));
+    let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_RESCAN, w!("Actualiser les caméras"));
+    let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_QUIT, w!("Quitter"));
+
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(hwnd);
+    let _ = TrackPopupMenu(
+        menu,
+        TPM_BOTTOMALIGN | TPM_LEFTALIGN,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        None,
+    );
+    let _ = DestroyMenu(menu);
+}
+
+/// Clamp a window top-left coordinate so the rectangle remains visible on the
+/// nearest monitor's work area.
+pub fn clamp_to_monitor(x: f32, y: f32, width: f32, height: f32) -> (f32, f32) {
+    unsafe {
+        let rc = RECT {
+            left: x.round() as i32,
+            top: y.round() as i32,
+            right: (x + width).round() as i32,
+            bottom: (y + height).round() as i32,
+        };
+        let monitor = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let work = info.rcWork;
+            let max_x = (work.right as f32 - width).max(work.left as f32);
+            let max_y = (work.bottom as f32 - height).max(work.top as f32);
+            return (
+                x.clamp(work.left as f32, max_x),
+                y.clamp(work.top as f32, max_y),
+            );
+        }
+    }
+    (x, y)
+}
+
+unsafe fn toggle_main_visibility(state: &PlatformState) {
+    let mh = state.main_hwnd.load(Ordering::Relaxed);
+    if mh != 0 {
+        let hwnd = HWND(mh as *mut core::ffi::c_void);
+        if IsWindowVisible(hwnd).as_bool() {
+            let _ = state.tx.send(PlatformEvent::TrayHide);
+        } else {
+            set_window_visible(mh, true);
+            let _ = state.tx.send(PlatformEvent::TrayShow);
+        }
+    } else {
+        let _ = state.tx.send(PlatformEvent::TrayShow);
+    }
+}
+
+pub fn set_window_opacity(hwnd: isize, alpha: f32) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd as *mut core::ffi::c_void);
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        let layered = WS_EX_LAYERED.0 as i32;
+        let byte = (alpha.clamp(0.1, 1.0) * 255.0).round() as u8;
+        if byte == 255 {
+            if (ex_style & layered) != 0 {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+                SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style & !layered);
+            }
+            return;
+        }
+        if (ex_style & layered) == 0 {
+            SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style | layered);
+        }
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), byte, LWA_ALPHA);
+    }
+}
+
+pub fn set_window_visible(hwnd: isize, visible: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd as *mut core::ffi::c_void);
+        if visible {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+        } else {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+const RUN_REG_PATH: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const RUN_VALUE_NAME: PCWSTR = w!("PTZControl");
+
+pub fn is_start_with_windows() -> bool {
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_REG_PATH, 0, KEY_READ, &mut key).0 != 0 {
+            return false;
+        }
+        let res = RegQueryValueExW(key, RUN_VALUE_NAME, None, None, None, None).0 == 0;
+        let _ = RegCloseKey(key);
+        res
+    }
+}
+
+pub fn set_start_with_windows(enabled: bool) -> Result<(), String> {
+    unsafe {
+        let mut key = HKEY::default();
+        let err = RegOpenKeyExW(HKEY_CURRENT_USER, RUN_REG_PATH, 0, KEY_WRITE, &mut key);
+        if err.0 != 0 {
+            return Err(format!("Erreur registre ({})", err.0));
+        }
+        let res = if enabled {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let quoted = format!("\"{}\"", exe.display());
+            let wide: Vec<u16> = quoted.encode_utf16().chain(std::iter::once(0)).collect();
+            let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+            let err = RegSetValueExW(key, RUN_VALUE_NAME, 0, REG_SZ, Some(bytes));
+            if err.0 == 0 {
+                Ok(())
+            } else {
+                Err(format!("Erreur registre ({})", err.0))
+            }
+        } else {
+            let _ = RegDeleteValueW(key, RUN_VALUE_NAME);
+            Ok(())
+        };
+        let _ = RegCloseKey(key);
+        res
+    }
+}
+
+pub fn pick_export_json_path() -> Option<PathBuf> {
+    let mut buf = [0u16; 512];
+    let default_name: Vec<u16> = "ptzcontrol-config.json\0".encode_utf16().collect();
+    buf[..default_name.len()].copy_from_slice(&default_name);
+    let filter: Vec<u16> = "Fichiers JSON (*.json)\0*.json\0Tous (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let def_ext: Vec<u16> = "json\0".encode_utf16().collect();
+
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrDefExt: PCWSTR(def_ext.as_ptr()),
+        Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    unsafe {
+        if GetSaveFileNameW(&mut ofn).as_bool() {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            return Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+        }
+    }
+    None
+}
+
+pub fn pick_import_json_path() -> Option<PathBuf> {
+    let mut buf = [0u16; 512];
+    let filter: Vec<u16> = "Fichiers JSON (*.json)\0*.json\0Tous (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    unsafe {
+        if GetOpenFileNameW(&mut ofn).as_bool() {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            return Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct StatusSnapshot {
+    pub current_camera: usize,
+    pub cameras: Vec<String>,
+    pub active_preset: Option<usize>,
+    pub focus: i32,
+    pub focus_auto: bool,
+    pub zoom: Option<i32>,
+    pub locked: bool,
+}
+
+pub struct HttpApiServer {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl HttpApiServer {
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn start(
+        port: u16,
+        tx: Sender<PlatformEvent>,
+        status: Arc<Mutex<StatusSnapshot>>,
+    ) -> Result<Self, String> {
+        let listener = TcpListener::bind(("127.0.0.1", port))
+            .map_err(|e| format!("Port {port} indisponible: {e}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("Erreur socket: {e}"))?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let thread = thread::Builder::new()
+            .name("ptzcontrol-http".into())
+            .spawn(move || {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            handle_http_client(&mut stream, &tx, &status);
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(35));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .map_err(|e| format!("Thread HTTP: {e}"))?;
+
+        Ok(Self {
+            port,
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for HttpApiServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn handle_http_client(
+    stream: &mut TcpStream,
+    tx: &Sender<PlatformEvent>,
+    status: &Arc<Mutex<StatusSnapshot>>,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut buf = [0u8; 2048];
+    let n = match stream.read(&mut buf) {
+        Ok(n) if n > 0 => n,
+        _ => return,
+    };
+    let req = String::from_utf8_lossy(&buf[..n]);
+    let first_line = req.lines().next().unwrap_or("");
+    let target = first_line.split_whitespace().nth(1).unwrap_or("/");
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+
+    let param = |key: &str| -> Option<&str> {
+        query
+            .split('&')
+            .filter_map(|p| p.split_once('='))
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v)
+    };
+
+    let (code, body) = if path == "/status" || path == "/" {
+        let snap = status.lock().map(|s| s.clone()).unwrap_or_default();
+        let json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string());
+        ("200 OK", json)
+    } else {
+        let current_cam = status.lock().map(|s| s.current_camera).unwrap_or(0);
+        let camera = param("camera")
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&c| (1..=3).contains(&c))
+            .map(|c| c - 1)
+            .unwrap_or(current_cam);
+        let steps = param("steps")
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(|s| s.clamp(1, 10))
+            .unwrap_or(1);
+
+        let action = if let Some(slot_str) = path.strip_prefix("/preset/") {
+            slot_str
+                .parse::<usize>()
+                .ok()
+                .filter(|s| (1..=8).contains(s))
+                .map(|s| {
+                    if param("store").map(|v| v == "1" || v == "true").unwrap_or(false) {
+                        RemoteAction::Store(s - 1)
+                    } else {
+                        RemoteAction::Restore(s - 1)
+                    }
+                })
+        } else if path == "/home" {
+            Some(RemoteAction::Home)
+        } else if path == "/pan/left" {
+            Some(RemoteAction::Pan(-1))
+        } else if path == "/pan/right" {
+            Some(RemoteAction::Pan(1))
+        } else if path == "/tilt/up" {
+            Some(RemoteAction::Tilt(1))
+        } else if path == "/tilt/down" {
+            Some(RemoteAction::Tilt(-1))
+        } else if path == "/zoom/in" {
+            Some(RemoteAction::Zoom(1))
+        } else if path == "/zoom/out" {
+            Some(RemoteAction::Zoom(-1))
+        } else if path == "/focus/auto" {
+            let enabled = param("enabled")
+                .map(|v| v != "0" && v != "false")
+                .unwrap_or(true);
+            Some(RemoteAction::FocusAuto(enabled))
+        } else if let Some(val_str) = path.strip_prefix("/focus/") {
+            val_str.parse::<i32>().ok().map(RemoteAction::Focus)
+        } else if path.starts_with("/camera/") {
+            Some(RemoteAction::SelectCamera)
+        } else {
+            None
+        };
+
+        let camera = if let Some(cam_str) = path.strip_prefix("/camera/") {
+            cam_str
+                .parse::<usize>()
+                .ok()
+                .filter(|c| (1..=3).contains(c))
+                .map(|c| c - 1)
+                .unwrap_or(camera)
+        } else {
+            camera
+        };
+
+        if let Some(action) = action {
+            let _ = tx.send(PlatformEvent::Message(RemoteMessage {
+                activate: false,
+                command: Some(RemoteCommand {
+                    camera,
+                    actions: vec![action],
+                    steps,
+                }),
+            }));
+            ("200 OK", "{\"ok\":true}".to_string())
+        } else {
+            ("404 Not Found", "{\"error\":\"unknown route\"}".to_string())
+        }
+    };
+
+    let response = format!(
+        "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
 }

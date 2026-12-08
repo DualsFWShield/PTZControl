@@ -14,10 +14,15 @@ use std::time::Duration;
 use windows::core::{w, GUID, Interface, VARIANT};
 use windows::Win32::Foundation::S_OK;
 use windows::Win32::Media::DirectShow::{
-    CameraControl_Flags_Auto, CameraControl_Flags_Manual, CameraControl_Focus, CameraControl_Pan,
-    CameraControl_Tilt, CameraControl_Zoom, IAMCameraControl, IAMVideoProcAmp, ICreateDevEnum,
-    VideoProcAmp_Brightness, VideoProcAmp_Contrast, VideoProcAmp_Saturation,
+    CameraControl_Exposure, CameraControl_Flags_Auto, CameraControl_Flags_Manual,
+    CameraControl_Focus, CameraControl_Pan, CameraControl_Tilt, CameraControl_Zoom,
+    IAMCameraControl, IAMVideoProcAmp, ICreateDevEnum, VideoProcAmp_BacklightCompensation,
+    VideoProcAmp_Brightness, VideoProcAmp_Contrast, VideoProcAmp_Flags_Auto,
+    VideoProcAmp_Flags_Manual, VideoProcAmp_Gain, VideoProcAmp_Gamma, VideoProcAmp_Hue,
+    VideoProcAmp_Saturation, VideoProcAmp_Sharpness, VideoProcAmp_WhiteBalance,
 };
+
+const VIDEO_PROC_AMP_POWERLINE_FREQUENCY: i32 = 13;
 use windows::Win32::Media::KernelStreaming::{
     IKsControl, IKsTopologyInfo, KSIDENTIFIER, KSIDENTIFIER_0, KSIDENTIFIER_0_0, KSNODETYPE_DEV_SPECIFIC,
     KSPROPERTY_TYPE_SET, KSPROPERTY_TYPE_SETSUPPORT, KSPROPERTY_TYPE_TOPOLOGY,
@@ -97,6 +102,15 @@ impl Range {
     pub fn zoom_delta(self) -> i32 {
         let unit = if self.step > 0 { self.step } else { 1 };
         (((self.max - self.min) / 150).max(1)) * unit
+    }
+
+    /// Step size for absolute DirectShow Pan/Tilt movement.
+    pub fn pt_step(self, speed_scale: f32) -> i32 {
+        let unit = self.step.max(1);
+        let span = (self.max - self.min).max(unit);
+        let base_units = ((span / 36) / unit).max(1);
+        let scaled_units = ((base_units as f32) * speed_scale).round().max(1.0) as i32;
+        scaled_units.saturating_mul(unit)
     }
 }
 
@@ -211,15 +225,24 @@ pub struct Camera {
     proc_amp: Option<IAMVideoProcAmp>,
     nodes: XuNodes,
     mechanical_pan_tilt: bool,
+    pub abs_pan_tilt_supported: bool,
     use_logitech_motion: bool,
     motor_interval: Duration,
     pub pan_range: Option<Range>,
     pub tilt_range: Option<Range>,
     pub zoom_range: Option<Range>,
     pub focus_range: Option<Range>,
+    pub exposure_range: Option<Range>,
     pub brightness_range: Option<Range>,
     pub contrast_range: Option<Range>,
     pub saturation_range: Option<Range>,
+    pub white_balance_range: Option<Range>,
+    pub gain_range: Option<Range>,
+    pub sharpness_range: Option<Range>,
+    pub backlight_range: Option<Range>,
+    pub power_line_freq_range: Option<Range>,
+    pub gamma_range: Option<Range>,
+    pub hue_range: Option<Range>,
 }
 
 impl Camera {
@@ -252,6 +275,8 @@ impl Camera {
                 camera.as_ref().and_then(|cam| camera_range(cam, CameraControl_Zoom.0));
             let focus_range =
                 camera.as_ref().and_then(|cam| camera_range(cam, CameraControl_Focus.0));
+            let exposure_range =
+                camera.as_ref().and_then(|cam| camera_range(cam, CameraControl_Exposure.0));
             let brightness_range = proc_amp
                 .as_ref()
                 .and_then(|amp| proc_range(amp, VideoProcAmp_Brightness.0));
@@ -261,6 +286,44 @@ impl Camera {
             let saturation_range = proc_amp
                 .as_ref()
                 .and_then(|amp| proc_range(amp, VideoProcAmp_Saturation.0));
+            let white_balance_range = proc_amp
+                .as_ref()
+                .and_then(|amp| proc_range(amp, VideoProcAmp_WhiteBalance.0));
+            let gain_range = proc_amp
+                .as_ref()
+                .and_then(|amp| proc_range(amp, VideoProcAmp_Gain.0));
+            let sharpness_range = proc_amp
+                .as_ref()
+                .and_then(|amp| proc_range(amp, VideoProcAmp_Sharpness.0));
+            let backlight_range = proc_amp
+                .as_ref()
+                .and_then(|amp| proc_range(amp, VideoProcAmp_BacklightCompensation.0));
+            let power_line_freq_range = proc_amp
+                .as_ref()
+                .and_then(|amp| proc_range(amp, VIDEO_PROC_AMP_POWERLINE_FREQUENCY));
+            let gamma_range = proc_amp
+                .as_ref()
+                .and_then(|amp| proc_range(amp, VideoProcAmp_Gamma.0));
+            let hue_range = proc_amp
+                .as_ref()
+                .and_then(|amp| proc_range(amp, VideoProcAmp_Hue.0));
+
+            let abs_pan_ok = pan_range.is_some()
+                && camera
+                    .as_ref()
+                    .map(|cam| {
+                        let (mut v, mut f) = (0, 0);
+                        cam.Get(CameraControl_Pan.0, &mut v, &mut f).is_ok()
+                    })
+                    .unwrap_or(false);
+            let abs_tilt_ok = tilt_range.is_some()
+                && camera
+                    .as_ref()
+                    .map(|cam| {
+                        let (mut v, mut f) = (0, 0);
+                        cam.Get(CameraControl_Tilt.0, &mut v, &mut f).is_ok()
+                    })
+                    .unwrap_or(false);
 
             Ok(Self {
                 info: info.clone(),
@@ -269,21 +332,68 @@ impl Camera {
                 proc_amp,
                 nodes,
                 mechanical_pan_tilt,
+                abs_pan_tilt_supported: abs_pan_ok || abs_tilt_ok,
                 use_logitech_motion,
                 motor_interval: Duration::from_millis(motor_interval_ms.clamp(10, 1000) as u64),
                 pan_range,
                 tilt_range,
                 zoom_range,
                 focus_range,
+                exposure_range,
                 brightness_range,
                 contrast_range,
                 saturation_range,
+                white_balance_range,
+                gain_range,
+                sharpness_range,
+                backlight_range,
+                power_line_freq_range,
+                gamma_range,
+                hue_range,
             })
         }
     }
 
     pub fn info(&self) -> &DeviceInfo {
         &self.info
+    }
+
+    pub fn device_key(&self) -> String {
+        crate::config::camera_key(&self.info.name, &self.info.path, self.info.vid, self.info.pid)
+    }
+
+    pub fn is_absolute_only_pt(&self) -> bool {
+        !self.mechanical_pan_tilt && !(self.use_logitech_motion && self.nodes.peripheral.is_some())
+    }
+
+    pub fn capabilities_summary(&self) -> String {
+        let mut caps = Vec::new();
+        if self.nodes.peripheral.is_some() {
+            caps.push("XU Logitech");
+        }
+        if self.abs_pan_tilt_supported {
+            caps.push("Pan/Tilt absolu");
+        }
+        if self.mechanical_pan_tilt {
+            caps.push("Pan/Tilt relatif");
+        }
+        if self.zoom_range.is_some() {
+            caps.push("Zoom");
+        }
+        if self.focus_range.is_some() {
+            caps.push("Focus");
+        }
+        if self.exposure_range.is_some() {
+            caps.push("Expo");
+        }
+        if self.white_balance_range.is_some() {
+            caps.push("WB");
+        }
+        if caps.is_empty() {
+            "Aucune capacité PTZ détectée".to_string()
+        } else {
+            caps.join(" · ")
+        }
     }
 
     pub fn set_motion_options(&mut self, use_logitech_motion: bool, motor_interval_ms: u32) {
@@ -306,10 +416,19 @@ impl Camera {
     }
 
     pub fn pan(&self, direction: i32) -> Result<()> {
+        self.pan_scaled(direction, 1.0)
+    }
+
+    pub fn pan_scaled(&self, direction: i32, speed_scale: f32) -> Result<()> {
         if direction == 0 {
             return self.stop_motion();
         }
         let direction = direction.signum();
+        let pulse = Duration::from_millis(
+            ((self.motor_interval.as_millis() as f32) * speed_scale)
+                .round()
+                .clamp(10.0, 500.0) as u64,
+        );
         if self.use_logitech_motion {
             if let Some(node) = self.nodes.peripheral {
                 // A short velocity pulse, mirroring the motor interval used by
@@ -322,7 +441,7 @@ impl Camera {
                     XU_PERIPHERAL_PANTILT_RELATIVE_CONTROL,
                     value,
                 )?;
-                sleep(self.motor_interval);
+                sleep(pulse);
                 return self.set_xu(
                     XU_PERIPHERAL_CONTROL,
                     node,
@@ -337,14 +456,15 @@ impl Camera {
         unsafe {
             if self.mechanical_pan_tilt {
                 camera.Set(KSPROPERTY_CAMERACONTROL_PAN_RELATIVE, direction, 0)?;
-                sleep(self.motor_interval);
+                sleep(pulse);
                 camera.Set(KSPROPERTY_CAMERACONTROL_PAN_RELATIVE, 0, 0)?;
             } else if let Some(range) = self.pan_range {
                 let mut value = 0;
                 let mut flags = 0;
                 if camera.Get(CameraControl_Pan.0, &mut value, &mut flags).is_ok() {
-                    value = range.clamp(value + direction);
-                    camera.Set(CameraControl_Pan.0, value, flags)?;
+                    let delta = direction * range.pt_step(speed_scale);
+                    value = range.clamp(value + delta);
+                    camera.Set(CameraControl_Pan.0, value, CameraControl_Flags_Manual.0)?;
                 }
             }
         }
@@ -352,10 +472,19 @@ impl Camera {
     }
 
     pub fn tilt(&self, direction: i32) -> Result<()> {
+        self.tilt_scaled(direction, 1.0)
+    }
+
+    pub fn tilt_scaled(&self, direction: i32, speed_scale: f32) -> Result<()> {
         if direction == 0 {
             return self.stop_motion();
         }
         let direction = direction.signum();
+        let pulse = Duration::from_millis(
+            ((self.motor_interval.as_millis() as f32) * speed_scale)
+                .round()
+                .clamp(10.0, 500.0) as u64,
+        );
         if self.use_logitech_motion {
             if let Some(node) = self.nodes.peripheral {
                 // The Logitech tilt axis uses the opposite sign of the
@@ -367,7 +496,7 @@ impl Camera {
                     XU_PERIPHERAL_PANTILT_RELATIVE_CONTROL,
                     value,
                 )?;
-                sleep(self.motor_interval);
+                sleep(pulse);
                 return self.set_xu(
                     XU_PERIPHERAL_CONTROL,
                     node,
@@ -382,14 +511,15 @@ impl Camera {
         unsafe {
             if self.mechanical_pan_tilt {
                 camera.Set(KSPROPERTY_CAMERACONTROL_TILT_RELATIVE, direction, 0)?;
-                sleep(self.motor_interval);
+                sleep(pulse);
                 camera.Set(KSPROPERTY_CAMERACONTROL_TILT_RELATIVE, 0, 0)?;
             } else if let Some(range) = self.tilt_range {
                 let mut value = 0;
                 let mut flags = 0;
                 if camera.Get(CameraControl_Tilt.0, &mut value, &mut flags).is_ok() {
-                    value = range.clamp(value + direction);
-                    camera.Set(CameraControl_Tilt.0, value, flags)?;
+                    let delta = direction * range.pt_step(speed_scale);
+                    value = range.clamp(value + delta);
+                    camera.Set(CameraControl_Tilt.0, value, CameraControl_Flags_Manual.0)?;
                 }
             }
         }
@@ -420,8 +550,8 @@ impl Camera {
                     let mut value = 0;
                     let mut flags = 0;
                     if camera.Get(CameraControl_Pan.0, &mut value, &mut flags).is_ok() {
-                        value = range.clamp(value + direction);
-                        camera.Set(CameraControl_Pan.0, value, flags)?;
+                        value = range.clamp(value + direction * range.pt_step(1.0));
+                        camera.Set(CameraControl_Pan.0, value, CameraControl_Flags_Manual.0)?;
                     }
                 }
             }
@@ -453,8 +583,8 @@ impl Camera {
                     let mut value = 0;
                     let mut flags = 0;
                     if camera.Get(CameraControl_Tilt.0, &mut value, &mut flags).is_ok() {
-                        value = range.clamp(value + direction);
-                        camera.Set(CameraControl_Tilt.0, value, flags)?;
+                        value = range.clamp(value + direction * range.pt_step(1.0));
+                        camera.Set(CameraControl_Tilt.0, value, CameraControl_Flags_Manual.0)?;
                     }
                 }
             }
@@ -495,6 +625,10 @@ impl Camera {
     }
 
     pub fn zoom(&self, direction: i32) -> Result<()> {
+        self.zoom_scaled(direction, 1.0)
+    }
+
+    pub fn zoom_scaled(&self, direction: i32, speed_scale: f32) -> Result<()> {
         let (Some(camera), Some(range)) = (&self.camera, self.zoom_range) else {
             return Ok(());
         };
@@ -505,9 +639,91 @@ impl Camera {
             if value < range.min || value > range.max {
                 value = range.default;
             }
-            let next = range.clamp(value + direction.signum() * range.zoom_delta());
+            let unit = range.step.max(1);
+            let step = (((range.zoom_delta() as f32) * speed_scale).round() as i32).max(unit);
+            let next = range.clamp(value + direction.signum() * step);
             camera.Set(CameraControl_Zoom.0, next, CameraControl_Flags_Manual.0)?;
         }
+        Ok(())
+    }
+
+    pub fn pan_abs(&self) -> Option<i32> {
+        let camera = self.camera.as_ref()?;
+        self.pan_range?;
+        unsafe {
+            let mut value = 0;
+            let mut flags = 0;
+            camera.Get(CameraControl_Pan.0, &mut value, &mut flags).ok()?;
+            Some(value)
+        }
+    }
+
+    pub fn set_pan_abs(&self, value: i32) -> Result<()> {
+        let Some(camera) = &self.camera else {
+            return Ok(());
+        };
+        let value = self.pan_range.map(|r| r.clamp(value)).unwrap_or(value);
+        unsafe { camera.Set(CameraControl_Pan.0, value, CameraControl_Flags_Manual.0)? };
+        Ok(())
+    }
+
+    pub fn tilt_abs(&self) -> Option<i32> {
+        let camera = self.camera.as_ref()?;
+        self.tilt_range?;
+        unsafe {
+            let mut value = 0;
+            let mut flags = 0;
+            camera.Get(CameraControl_Tilt.0, &mut value, &mut flags).ok()?;
+            Some(value)
+        }
+    }
+
+    pub fn set_tilt_abs(&self, value: i32) -> Result<()> {
+        let Some(camera) = &self.camera else {
+            return Ok(());
+        };
+        let value = self.tilt_range.map(|r| r.clamp(value)).unwrap_or(value);
+        unsafe { camera.Set(CameraControl_Tilt.0, value, CameraControl_Flags_Manual.0)? };
+        Ok(())
+    }
+
+    pub fn zoom_abs(&self) -> Option<i32> {
+        let camera = self.camera.as_ref()?;
+        self.zoom_range?;
+        unsafe {
+            let mut value = 0;
+            let mut flags = 0;
+            camera.Get(CameraControl_Zoom.0, &mut value, &mut flags).ok()?;
+            Some(value)
+        }
+    }
+
+    pub fn set_zoom_abs(&self, value: i32) -> Result<()> {
+        self.zoom_to(self.zoom_range.map(|r| r.clamp(value)).unwrap_or(value))
+    }
+
+    pub fn exposure(&self) -> Option<(i32, bool)> {
+        let camera = self.camera.as_ref()?;
+        self.exposure_range?;
+        unsafe {
+            let mut value = 0;
+            let mut flags = 0;
+            camera.Get(CameraControl_Exposure.0, &mut value, &mut flags).ok()?;
+            Some((value, flags & CameraControl_Flags_Auto.0 != 0))
+        }
+    }
+
+    pub fn set_exposure(&self, value: i32, auto: bool) -> Result<()> {
+        let Some(camera) = &self.camera else {
+            return Ok(());
+        };
+        let value = self.exposure_range.map(|r| r.clamp(value)).unwrap_or(value);
+        let flags = if auto {
+            CameraControl_Flags_Auto.0
+        } else {
+            CameraControl_Flags_Manual.0
+        };
+        unsafe { camera.Set(CameraControl_Exposure.0, value, flags)? };
         Ok(())
     }
 
@@ -556,7 +772,7 @@ impl Camera {
             .brightness_range
             .map(|range| range.clamp(value))
             .unwrap_or(value);
-        unsafe { amp.Set(VideoProcAmp_Brightness.0, value, 1)? };
+        unsafe { amp.Set(VideoProcAmp_Brightness.0, value, VideoProcAmp_Flags_Manual.0)? };
         Ok(())
     }
 
@@ -578,7 +794,7 @@ impl Camera {
             .contrast_range
             .map(|range| range.clamp(value))
             .unwrap_or(value);
-        unsafe { amp.Set(VideoProcAmp_Contrast.0, value, 1)? };
+        unsafe { amp.Set(VideoProcAmp_Contrast.0, value, VideoProcAmp_Flags_Manual.0)? };
         Ok(())
     }
 
@@ -600,8 +816,104 @@ impl Camera {
             .saturation_range
             .map(|range| range.clamp(value))
             .unwrap_or(value);
-        unsafe { amp.Set(VideoProcAmp_Saturation.0, value, 1)? };
+        unsafe { amp.Set(VideoProcAmp_Saturation.0, value, VideoProcAmp_Flags_Manual.0)? };
         Ok(())
+    }
+
+    pub fn white_balance(&self) -> Option<(i32, bool)> {
+        let amp = self.proc_amp.as_ref()?;
+        self.white_balance_range?;
+        unsafe {
+            let mut value = 0;
+            let mut flags = 0;
+            amp.Get(VideoProcAmp_WhiteBalance.0, &mut value, &mut flags).ok()?;
+            Some((value, flags & VideoProcAmp_Flags_Auto.0 != 0))
+        }
+    }
+
+    pub fn set_white_balance(&self, value: i32, auto: bool) -> Result<()> {
+        let Some(amp) = &self.proc_amp else {
+            return Ok(());
+        };
+        let value = self
+            .white_balance_range
+            .map(|r| r.clamp(value))
+            .unwrap_or(value);
+        let flags = if auto {
+            VideoProcAmp_Flags_Auto.0
+        } else {
+            VideoProcAmp_Flags_Manual.0
+        };
+        unsafe { amp.Set(VideoProcAmp_WhiteBalance.0, value, flags)? };
+        Ok(())
+    }
+
+    fn get_proc_manual(&self, property: i32, range: Option<Range>) -> Option<i32> {
+        let amp = self.proc_amp.as_ref()?;
+        range?;
+        unsafe {
+            let mut value = 0;
+            let mut flags = 0;
+            amp.Get(property, &mut value, &mut flags).ok()?;
+            Some(value)
+        }
+    }
+
+    fn set_proc_manual(&self, property: i32, range: Option<Range>, value: i32) -> Result<()> {
+        let Some(amp) = &self.proc_amp else {
+            return Ok(());
+        };
+        let value = range.map(|r| r.clamp(value)).unwrap_or(value);
+        unsafe { amp.Set(property, value, VideoProcAmp_Flags_Manual.0)? };
+        Ok(())
+    }
+
+    pub fn gain(&self) -> Option<i32> {
+        self.get_proc_manual(VideoProcAmp_Gain.0, self.gain_range)
+    }
+
+    pub fn set_gain(&self, value: i32) -> Result<()> {
+        self.set_proc_manual(VideoProcAmp_Gain.0, self.gain_range, value)
+    }
+
+    pub fn sharpness(&self) -> Option<i32> {
+        self.get_proc_manual(VideoProcAmp_Sharpness.0, self.sharpness_range)
+    }
+
+    pub fn set_sharpness(&self, value: i32) -> Result<()> {
+        self.set_proc_manual(VideoProcAmp_Sharpness.0, self.sharpness_range, value)
+    }
+
+    pub fn backlight(&self) -> Option<i32> {
+        self.get_proc_manual(VideoProcAmp_BacklightCompensation.0, self.backlight_range)
+    }
+
+    pub fn set_backlight(&self, value: i32) -> Result<()> {
+        self.set_proc_manual(VideoProcAmp_BacklightCompensation.0, self.backlight_range, value)
+    }
+
+    pub fn power_line_freq(&self) -> Option<i32> {
+        self.get_proc_manual(VIDEO_PROC_AMP_POWERLINE_FREQUENCY, self.power_line_freq_range)
+    }
+
+    pub fn set_power_line_freq(&self, value: i32) -> Result<()> {
+        self.set_proc_manual(VIDEO_PROC_AMP_POWERLINE_FREQUENCY, self.power_line_freq_range, value)
+    }
+
+    pub fn gamma(&self) -> Option<i32> {
+        self.get_proc_manual(VideoProcAmp_Gamma.0, self.gamma_range)
+    }
+
+    pub fn set_gamma(&self, value: i32) -> Result<()> {
+        self.set_proc_manual(VideoProcAmp_Gamma.0, self.gamma_range, value)
+    }
+
+    pub fn hue(&self) -> Option<i32> {
+        self.get_proc_manual(VideoProcAmp_Hue.0, self.hue_range)
+    }
+
+    pub fn set_hue(&self, value: i32) -> Result<()> {
+        self.set_proc_manual(VideoProcAmp_Hue.0, self.hue_range, value)
     }
 
     pub fn home(&self) -> Result<()> {
@@ -616,8 +928,16 @@ impl Camera {
                 XU_PERIPHERAL_PANTILT_MODE_CONTROL,
                 PANTILT_GOTOHOME,
             )?;
-        } else if let Some(range) = self.zoom_range {
-            let _ = self.zoom_to(range.default);
+        } else {
+            if let Some(range) = self.pan_range {
+                let _ = self.set_pan_abs(range.default);
+            }
+            if let Some(range) = self.tilt_range {
+                let _ = self.set_tilt_abs(range.default);
+            }
+            if let Some(range) = self.zoom_range {
+                let _ = self.zoom_to(range.default);
+            }
         }
         Ok(())
     }
@@ -631,7 +951,11 @@ impl Camera {
         Ok(())
     }
 
-    pub fn save_preset(&self, slot: usize) -> Result<()> {
+    pub fn hardware_slot_for(slot: usize, offset: u8) -> usize {
+        (slot + offset as usize) % NUM_PRESETS
+    }
+
+    pub fn save_hardware_preset(&self, slot: usize, offset: u8) -> Result<()> {
         if slot >= NUM_PRESETS {
             return Err(CameraError("Numéro de préréglage invalide".into()));
         }
@@ -640,15 +964,16 @@ impl Camera {
                 "Cette caméra ne stocke pas les préréglages dans son matériel".into(),
             ));
         };
+        let hw_slot = Self::hardware_slot_for(slot, offset);
         self.set_xu(
             XU_PERIPHERAL_CONTROL,
             node,
             XU_PERIPHERAL_PANTILT_MODE_CONTROL,
-            PANTILT_SET_PRESET_BASE + slot as u32,
+            PANTILT_SET_PRESET_BASE + hw_slot as u32,
         )
     }
 
-    pub fn recall_preset(&self, slot: usize) -> Result<()> {
+    pub fn recall_hardware_preset(&self, slot: usize, offset: u8) -> Result<()> {
         if slot >= NUM_PRESETS {
             return Err(CameraError("Numéro de préréglage invalide".into()));
         }
@@ -657,12 +982,182 @@ impl Camera {
                 "Cette caméra ne gère pas les préréglages matériels".into(),
             ));
         };
+        let hw_slot = Self::hardware_slot_for(slot, offset);
         self.set_xu(
             XU_PERIPHERAL_CONTROL,
             node,
             XU_PERIPHERAL_PANTILT_MODE_CONTROL,
-            PANTILT_GOTO_PRESET_BASE + slot as u32,
+            PANTILT_GOTO_PRESET_BASE + hw_slot as u32,
         )
+    }
+
+    pub fn effective_preset_mode(&self, configured: crate::config::PresetMode) -> crate::config::PresetMode {
+        use crate::config::PresetMode;
+        match configured {
+            PresetMode::Auto => {
+                if self.abs_pan_tilt_supported || !self.has_hardware_presets() {
+                    PresetMode::Software
+                } else {
+                    PresetMode::Hybrid
+                }
+            }
+            PresetMode::Hardware | PresetMode::Hybrid if !self.has_hardware_presets() => {
+                PresetMode::Software
+            }
+            other => other,
+        }
+    }
+
+    pub fn capture_preset(&self, include_image: bool) -> crate::config::PresetData {
+        let mut data = crate::config::PresetData {
+            saved: true,
+            pan: self.pan_abs(),
+            tilt: self.tilt_abs(),
+            zoom: self.zoom_abs(),
+            ..Default::default()
+        };
+        if let Some((focus, auto)) = self.focus() {
+            data.focus = Some(focus);
+            data.focus_auto = Some(auto);
+        }
+        if include_image {
+            data.brightness = self.brightness();
+            data.contrast = self.contrast();
+            data.saturation = self.saturation();
+            if let Some((exp, auto)) = self.exposure() {
+                data.exposure = Some(exp);
+                data.exposure_auto = Some(auto);
+            }
+            if let Some((wb, auto)) = self.white_balance() {
+                data.white_balance = Some(wb);
+                data.white_balance_auto = Some(auto);
+            }
+            data.gain = self.gain();
+            data.sharpness = self.sharpness();
+            data.backlight = self.backlight();
+            data.power_line_freq = self.power_line_freq();
+            data.gamma = self.gamma();
+            data.hue = self.hue();
+        }
+        data
+    }
+
+    pub fn apply_software_preset(
+        &self,
+        data: &crate::config::PresetData,
+        include_image: bool,
+    ) -> Result<()> {
+        if !data.has_data() {
+            return Err(CameraError("Préréglage vide — appuyez sur M puis sur ce numéro".into()));
+        }
+        let mut applied = 0usize;
+        if let Some(pan) = data.pan {
+            self.set_pan_abs(pan)?;
+            applied += 1;
+        }
+        if let Some(tilt) = data.tilt {
+            self.set_tilt_abs(tilt)?;
+            applied += 1;
+        }
+        if let Some(zoom) = data.zoom {
+            self.set_zoom_abs(zoom)?;
+            applied += 1;
+        }
+        if let Some(auto) = data.focus_auto {
+            let val = data.focus.unwrap_or_else(|| self.focus_range.map(|r| r.default).unwrap_or(0));
+            let _ = self.set_focus(val, auto);
+            applied += 1;
+        } else if let Some(focus) = data.focus {
+            let _ = self.set_focus(focus, false);
+            applied += 1;
+        }
+        if include_image {
+            if let Some(v) = data.brightness { let _ = self.set_brightness(v); }
+            if let Some(v) = data.contrast { let _ = self.set_contrast(v); }
+            if let Some(v) = data.saturation { let _ = self.set_saturation(v); }
+            if let Some(auto) = data.exposure_auto {
+                let v = data.exposure.unwrap_or_else(|| self.exposure_range.map(|r| r.default).unwrap_or(0));
+                let _ = self.set_exposure(v, auto);
+            } else if let Some(v) = data.exposure {
+                let _ = self.set_exposure(v, false);
+            }
+            if let Some(auto) = data.white_balance_auto {
+                let v = data.white_balance.unwrap_or_else(|| self.white_balance_range.map(|r| r.default).unwrap_or(4600));
+                let _ = self.set_white_balance(v, auto);
+            } else if let Some(v) = data.white_balance {
+                let _ = self.set_white_balance(v, false);
+            }
+            if let Some(v) = data.gain { let _ = self.set_gain(v); }
+            if let Some(v) = data.sharpness { let _ = self.set_sharpness(v); }
+            if let Some(v) = data.backlight { let _ = self.set_backlight(v); }
+            if let Some(v) = data.power_line_freq { let _ = self.set_power_line_freq(v); }
+            if let Some(v) = data.gamma { let _ = self.set_gamma(v); }
+            if let Some(v) = data.hue { let _ = self.set_hue(v); }
+        }
+        if applied == 0 && !include_image {
+            return Err(CameraError(
+                "Cette caméra n'expose pas de coordonnées absolues (Pan/Tilt/Zoom/Focus)".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn capture_image_settings(&self) -> crate::config::ImageSettings {
+        let mut s = crate::config::ImageSettings {
+            brightness: self.brightness(),
+            contrast: self.contrast(),
+            saturation: self.saturation(),
+            gain: self.gain(),
+            sharpness: self.sharpness(),
+            backlight: self.backlight(),
+            power_line_freq: self.power_line_freq(),
+            gamma: self.gamma(),
+            hue: self.hue(),
+            ..Default::default()
+        };
+        if let Some((v, auto)) = self.focus() {
+            s.focus = Some(v);
+            s.focus_auto = Some(auto);
+        }
+        if let Some((v, auto)) = self.exposure() {
+            s.exposure = Some(v);
+            s.exposure_auto = Some(auto);
+        }
+        if let Some((v, auto)) = self.white_balance() {
+            s.white_balance = Some(v);
+            s.white_balance_auto = Some(auto);
+        }
+        s
+    }
+
+    pub fn apply_image_settings(&self, img: &crate::config::ImageSettings) {
+        if let Some(auto) = img.focus_auto {
+            let v = img.focus.unwrap_or_else(|| self.focus_range.map(|r| r.default).unwrap_or(0));
+            let _ = self.set_focus(v, auto);
+        } else if let Some(v) = img.focus {
+            let _ = self.set_focus(v, false);
+        }
+        if let Some(v) = img.brightness { let _ = self.set_brightness(v); }
+        if let Some(v) = img.contrast { let _ = self.set_contrast(v); }
+        if let Some(v) = img.saturation { let _ = self.set_saturation(v); }
+        if let Some(auto) = img.exposure_auto {
+            let v = img.exposure.unwrap_or_else(|| self.exposure_range.map(|r| r.default).unwrap_or(0));
+            let _ = self.set_exposure(v, auto);
+        } else if let Some(v) = img.exposure {
+            let _ = self.set_exposure(v, false);
+        }
+        if let Some(auto) = img.white_balance_auto {
+            let v = img.white_balance.unwrap_or_else(|| self.white_balance_range.map(|r| r.default).unwrap_or(4600));
+            let _ = self.set_white_balance(v, auto);
+        } else if let Some(v) = img.white_balance {
+            let _ = self.set_white_balance(v, false);
+        }
+        if let Some(v) = img.gain { let _ = self.set_gain(v); }
+        if let Some(v) = img.sharpness { let _ = self.set_sharpness(v); }
+        if let Some(v) = img.backlight { let _ = self.set_backlight(v); }
+        if let Some(v) = img.power_line_freq { let _ = self.set_power_line_freq(v); }
+        if let Some(v) = img.gamma { let _ = self.set_gamma(v); }
+        if let Some(v) = img.hue { let _ = self.set_hue(v); }
     }
 
     fn set_xu(&self, set: GUID, node: u32, id: u32, value: u32) -> Result<()> {

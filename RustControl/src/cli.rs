@@ -8,17 +8,20 @@ use serde::{Deserialize, Serialize};
 pub struct RemoteCommand {
     /// Zero-based camera index.
     pub camera: usize,
-    pub action: RemoteAction,
+    pub actions: Vec<RemoteAction>,
     pub steps: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RemoteAction {
+    SelectCamera,
     Home,
     Pan(i32),
     Tilt(i32),
     Zoom(i32),
+    FocusAuto(bool),
+    Focus(i32),
     Restore(usize),
     Store(usize),
 }
@@ -47,11 +50,14 @@ pub struct Parsed {
 #[derive(Default)]
 struct Fields {
     camera: usize,
+    camera_set: bool,
     steps: u32,
     home: bool,
     pan: i32,
     tilt: i32,
     zoom: i32,
+    focus_auto: Option<bool>,
+    focus: Option<i32>,
     restore: Option<usize>,
     store: Option<usize>,
 }
@@ -117,9 +123,19 @@ pub fn parse_from<I: IntoIterator<Item = String>>(args: I) -> Parsed {
             f.zoom = 1;
         } else if lower == "zoom_out" || lower == "zoom-" {
             f.zoom = -1;
+        } else if lower == "focus_auto" {
+            f.focus_auto = Some(true);
+        } else if lower == "focus_manual" {
+            f.focus_auto = Some(false);
+        } else if let Some(value) = lower.strip_prefix("focus:") {
+            match value.parse::<i32>() {
+                Ok(v) => f.focus = Some(v),
+                Err(_) => out.syntax_error = true,
+            }
         } else if let Ok(n) = lower.parse::<usize>() {
             if (1..=3).contains(&n) {
                 f.camera = n - 1;
+                f.camera_set = true;
             } else {
                 out.syntax_error = true;
             }
@@ -127,28 +143,45 @@ pub fn parse_from<I: IntoIterator<Item = String>>(args: I) -> Parsed {
         // Unknown switches are ignored, like the original MFC parser.
     }
 
-    // Original execution order: Home -> Pan -> Tilt -> Zoom -> Restore -> Store.
-    let action = if f.home {
-        Some(RemoteAction::Home)
-    } else if f.pan != 0 {
-        Some(RemoteAction::Pan(f.pan))
-    } else if f.tilt != 0 {
-        Some(RemoteAction::Tilt(f.tilt))
-    } else if f.zoom != 0 {
-        Some(RemoteAction::Zoom(f.zoom))
-    } else if let Some(slot) = f.restore {
-        Some(RemoteAction::Restore(slot))
-    } else if let Some(slot) = f.store {
-        Some(RemoteAction::Store(slot))
-    } else {
-        None
-    };
+    // Execution order: Home -> Pan -> Tilt -> Zoom -> Focus -> Restore -> Store.
+    let mut actions = Vec::new();
+    if f.home {
+        actions.push(RemoteAction::Home);
+    }
+    if f.pan != 0 {
+        actions.push(RemoteAction::Pan(f.pan));
+    }
+    if f.tilt != 0 {
+        actions.push(RemoteAction::Tilt(f.tilt));
+    }
+    if f.zoom != 0 {
+        actions.push(RemoteAction::Zoom(f.zoom));
+    }
+    if let Some(auto) = f.focus_auto {
+        actions.push(RemoteAction::FocusAuto(auto));
+    }
+    if let Some(val) = f.focus {
+        actions.push(RemoteAction::Focus(val));
+    }
+    if let Some(slot) = f.restore {
+        actions.push(RemoteAction::Restore(slot));
+    }
+    if let Some(slot) = f.store {
+        actions.push(RemoteAction::Store(slot));
+    }
+    if actions.is_empty() && f.camera_set {
+        actions.push(RemoteAction::SelectCamera);
+    }
 
-    out.options.command = action.map(|action| RemoteCommand {
-        camera: f.camera,
-        action,
-        steps: f.steps.max(1),
-    });
+    out.options.command = if actions.is_empty() {
+        None
+    } else {
+        Some(RemoteCommand {
+            camera: f.camera,
+            actions,
+            steps: f.steps.max(1),
+        })
+    };
     out
 }
 
@@ -175,19 +208,26 @@ mod tests {
         let command = parsed.options.command.expect("command");
         assert_eq!(command.camera, 1);
         assert_eq!(command.steps, 3);
-        assert!(matches!(command.action, RemoteAction::Pan(-1)));
+        assert!(matches!(command.actions.as_slice(), [RemoteAction::Pan(-1)]));
     }
 
     #[test]
-    fn priority_matches_original_application() {
+    fn chains_actions_in_documented_order() {
         let parsed = parse_from([
             "-restore:4".to_string(),
             "-move_home".to_string(),
             "-zoom_in".to_string(),
+            "-focus_auto".to_string(),
         ]);
+        let command = parsed.options.command.expect("command");
         assert!(matches!(
-            parsed.options.command.expect("command").action,
-            RemoteAction::Home
+            command.actions.as_slice(),
+            [
+                RemoteAction::Home,
+                RemoteAction::Zoom(1),
+                RemoteAction::FocusAuto(true),
+                RemoteAction::Restore(3)
+            ]
         ));
     }
 
