@@ -31,6 +31,8 @@ const GREEN: Color32 = Color32::from_rgb(52, 211, 153);
 const RED: Color32 = Color32::from_rgb(248, 113, 113);
 const ORANGE: Color32 = Color32::from_rgb(251, 146, 60);
 
+const SETTINGS_TITLE: &str = "PTZ Control — Paramètres";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsTab {
     General,
@@ -208,6 +210,7 @@ impl PtzApp {
             }
         };
         if let Some(platform) = &platform {
+            platform.set_egui_ctx(cc.egui_ctx.clone());
             platform.reload_hotkeys(config.hotkeys.clone());
         }
 
@@ -301,6 +304,7 @@ impl PtzApp {
             match HttpApiServer::start(
                 wanted_port,
                 platform.event_sender(),
+                platform.egui_ctx_handle(),
                 self.http_status.clone(),
             ) {
                 Ok(server) => {
@@ -1259,11 +1263,13 @@ impl PtzApp {
 
     fn set_window_visible_state(&mut self, ctx: &egui::Context, visible: bool) {
         self.window_hidden = !visible;
-        if let Some(hwnd) = self.main_hwnd {
-            platform::set_window_visible(hwnd, visible);
+        if let Some(platform) = &self.platform {
+            platform.set_tray_hidden(!visible, self.config.general.always_on_top);
         }
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
         if visible {
+            self.applied_alpha_byte = None;
+            self.applied_always_on_top = None;
+            self.last_applied_inner_size = None;
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
@@ -2510,7 +2516,7 @@ impl PtzApp {
             return;
         }
         let builder = egui::ViewportBuilder::default()
-            .with_title("PTZ Control — Paramètres")
+            .with_title(SETTINGS_TITLE)
             .with_decorations(false)
             .with_inner_size([780.0, 640.0])
             .with_min_inner_size([660.0, 520.0])
@@ -2595,11 +2601,17 @@ impl PtzApp {
                     ctx.set_cursor_icon(egui::CursorIcon::Grab);
                 }
 
-                if drag_resp.drag_started_by(egui::PointerButton::Primary) {
-                    self.settings_drag_origin = platform::cursor_pos().and_then(|cur| {
-                        ctx.input(|i| i.viewport().outer_rect.map(|r| (cur, r.min)))
-                    });
-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                if drag_resp.is_pointer_button_down_on()
+                    && ctx.input(|i| i.pointer.primary_pressed())
+                {
+                    if platform::start_native_window_drag(SETTINGS_TITLE) {
+                        self.settings_drag_origin = None;
+                    } else {
+                        self.settings_drag_origin = platform::cursor_pos().and_then(|cur| {
+                            ctx.input(|i| i.viewport().outer_rect.map(|r| (cur, r.min)))
+                        });
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
                 } else if drag_resp.dragged_by(egui::PointerButton::Primary) {
                     if let Some((start_cur, start_win)) = self.settings_drag_origin {
                         if let Some(cur) = platform::cursor_pos() {
@@ -3556,13 +3568,17 @@ impl eframe::App for PtzApp {
             }
         }
 
-        self.apply_saved_position(ctx);
-        self.apply_always_on_top(ctx);
-        self.apply_dynamic_size(ctx);
-        self.track_window_position(ctx);
+        if !self.window_hidden {
+            self.apply_saved_position(ctx);
+            self.apply_always_on_top(ctx);
+            self.apply_dynamic_size(ctx);
+            self.track_window_position(ctx);
+        }
         self.poll_events(ctx);
-        self.process_hotkey_capture(ctx);
-        self.process_local_input(ctx);
+        if !self.window_hidden {
+            self.process_hotkey_capture(ctx);
+            self.process_local_input(ctx);
+        }
 
         if let Some(at) = self.pending_hotplug_at {
             if Instant::now() >= at {
@@ -3571,18 +3587,20 @@ impl eframe::App for PtzApp {
             }
         }
 
-        if let Some(hwnd) = self.main_hwnd {
-            let hovered_or_settings = self.show_settings
-                || ctx.input(|i| i.focused || i.pointer.hover_pos().is_some());
-            let target_alpha = if hovered_or_settings {
-                self.config.general.opacity
-            } else {
-                self.config.general.unfocused_opacity
-            };
-            let byte = (target_alpha.clamp(0.1, 1.0) * 255.0).round() as u8;
-            if self.applied_alpha_byte != Some(byte) {
-                platform::set_window_opacity(hwnd, target_alpha);
-                self.applied_alpha_byte = Some(byte);
+        if !self.window_hidden {
+            if let Some(hwnd) = self.main_hwnd {
+                let hovered_or_settings = self.show_settings
+                    || ctx.input(|i| i.focused || i.pointer.hover_pos().is_some());
+                let target_alpha = if hovered_or_settings {
+                    self.config.general.opacity
+                } else {
+                    self.config.general.unfocused_opacity
+                };
+                let byte = (target_alpha.clamp(0.1, 1.0) * 255.0).round() as u8;
+                if self.applied_alpha_byte != Some(byte) {
+                    platform::set_window_opacity(hwnd, target_alpha);
+                    self.applied_alpha_byte = Some(byte);
+                }
             }
         }
 
@@ -3624,7 +3642,11 @@ impl eframe::App for PtzApp {
             self.persist();
         }
 
-        ctx.request_repaint_after(Duration::from_millis(80));
+        if self.window_hidden {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

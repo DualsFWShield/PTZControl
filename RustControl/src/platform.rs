@@ -31,7 +31,7 @@ use windows::Win32::UI::Controls::Dialogs::{
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
+    RegisterHotKey, ReleaseCapture, UnregisterHotKey, HOT_KEY_MODIFIERS,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
@@ -39,12 +39,15 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowLongW,
-    IsWindowVisible, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowLongW, ShowWindow,
-    TrackPopupMenu, TranslateMessage, GWLP_USERDATA, GWL_EXSTYLE, IDI_APPLICATION, LWA_ALPHA,
-    MF_STRING, MSG, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_HOTKEY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_POPUP,
+    GetWindowRect, GetWindowThreadProcessId, LoadIconW, PostMessageW, PostQuitMessage,
+    RegisterClassW, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
+    GWLP_USERDATA, GWL_EXSTYLE, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST, IDI_APPLICATION, LWA_ALPHA,
+    MF_STRING, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_RESTORE,
+    SW_SHOW, SW_SHOWNA, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
+    WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::cli::{self, RemoteAction, RemoteCommand, RemoteMessage};
@@ -91,6 +94,9 @@ struct PlatformState {
     tx: Sender<PlatformEvent>,
     shared: Arc<Mutex<Vec<HotkeyBinding>>>,
     main_hwnd: Arc<AtomicIsize>,
+    egui_ctx: Arc<Mutex<Option<egui::Context>>>,
+    tray_hidden: Arc<AtomicBool>,
+    saved_rect: Arc<Mutex<Option<(i32, i32)>>>,
     registered: Vec<RegisteredHotkey>,
     next_id: i32,
 }
@@ -99,8 +105,19 @@ pub struct Platform {
     hwnd: isize,
     shared: Arc<Mutex<Vec<HotkeyBinding>>>,
     main_hwnd: Arc<AtomicIsize>,
+    egui_ctx: Arc<Mutex<Option<egui::Context>>>,
+    tray_hidden: Arc<AtomicBool>,
+    saved_rect: Arc<Mutex<Option<(i32, i32)>>>,
     tx: Sender<PlatformEvent>,
     thread: Option<JoinHandle<()>>,
+}
+
+fn wake_egui(egui_ctx: &Arc<Mutex<Option<egui::Context>>>) {
+    if let Ok(guard) = egui_ctx.lock() {
+        if let Some(ctx) = guard.as_ref() {
+            ctx.request_repaint();
+        }
+    }
 }
 
 impl Platform {
@@ -109,9 +126,15 @@ impl Platform {
         let tx_clone = tx.clone();
         let shared = Arc::new(Mutex::new(Vec::new()));
         let main_hwnd = Arc::new(AtomicIsize::new(0));
+        let egui_ctx = Arc::new(Mutex::new(None));
+        let tray_hidden = Arc::new(AtomicBool::new(false));
+        let saved_rect = Arc::new(Mutex::new(None));
         let (ready_tx, ready_rx) = mpsc::channel::<Result<isize, String>>();
         let thread_shared = shared.clone();
         let thread_main_hwnd = main_hwnd.clone();
+        let thread_egui_ctx = egui_ctx.clone();
+        let thread_tray_hidden = tray_hidden.clone();
+        let thread_saved_rect = saved_rect.clone();
 
         let join = thread::Builder::new()
             .name("ptzcontrol-platform".into())
@@ -120,6 +143,9 @@ impl Platform {
                     tx: tx_clone,
                     shared: thread_shared,
                     main_hwnd: thread_main_hwnd,
+                    egui_ctx: thread_egui_ctx,
+                    tray_hidden: thread_tray_hidden,
+                    saved_rect: thread_saved_rect,
                     registered: Vec::new(),
                     next_id: 1,
                 });
@@ -206,6 +232,9 @@ impl Platform {
                 hwnd,
                 shared,
                 main_hwnd,
+                egui_ctx,
+                tray_hidden,
+                saved_rect,
                 tx,
                 thread: Some(join),
             },
@@ -215,6 +244,23 @@ impl Platform {
 
     pub fn set_main_hwnd(&self, hwnd: isize) {
         self.main_hwnd.store(hwnd, Ordering::Relaxed);
+    }
+
+    pub fn set_egui_ctx(&self, ctx: egui::Context) {
+        if let Ok(mut guard) = self.egui_ctx.lock() {
+            *guard = Some(ctx);
+        }
+    }
+
+    pub fn egui_ctx_handle(&self) -> Arc<Mutex<Option<egui::Context>>> {
+        self.egui_ctx.clone()
+    }
+
+    pub fn set_tray_hidden(&self, hidden: bool, always_on_top: bool) {
+        let mh = self.main_hwnd.load(Ordering::Relaxed);
+        unsafe {
+            apply_tray_hidden(mh, hidden, always_on_top, &self.tray_hidden, &self.saved_rect);
+        }
     }
 
     pub fn event_sender(&self) -> Sender<PlatformEvent> {
@@ -286,6 +332,7 @@ unsafe extern "system" fn wnd_proc(
                 let id = wparam.0 as i32;
                 if let Some(registered) = state.registered.iter().find(|r| r.id == id) {
                     let _ = state.tx.send(PlatformEvent::Hotkey(registered.target));
+                    wake_egui(&state.egui_ctx);
                 }
             }
             LRESULT(0)
@@ -301,10 +348,21 @@ unsafe extern "system" fn wnd_proc(
                         if message.activate && message.command.is_none() {
                             let mh = state.main_hwnd.load(Ordering::Relaxed);
                             if mh != 0 {
-                                set_window_visible(mh, true);
+                                if state.tray_hidden.load(Ordering::Relaxed) {
+                                    apply_tray_hidden(
+                                        mh,
+                                        false,
+                                        true,
+                                        &state.tray_hidden,
+                                        &state.saved_rect,
+                                    );
+                                } else {
+                                    set_window_visible(mh, true);
+                                }
                             }
                         }
                         let _ = state.tx.send(PlatformEvent::Message(message));
+                        wake_egui(&state.egui_ctx);
                     }
                 }
             }
@@ -338,13 +396,21 @@ unsafe extern "system" fn wnd_proc(
                     ID_TRAY_SHOW => toggle_main_visibility(state),
                     ID_TRAY_SETTINGS => {
                         let mh = state.main_hwnd.load(Ordering::Relaxed);
-                        if mh != 0 && !IsWindowVisible(HWND(mh as *mut core::ffi::c_void)).as_bool() {
-                            set_window_visible(mh, true);
+                        if mh != 0 && state.tray_hidden.load(Ordering::Relaxed) {
+                            apply_tray_hidden(
+                                mh,
+                                false,
+                                true,
+                                &state.tray_hidden,
+                                &state.saved_rect,
+                            );
                         }
                         let _ = state.tx.send(PlatformEvent::TraySettings);
+                        wake_egui(&state.egui_ctx);
                     }
                     ID_TRAY_RESCAN => {
                         let _ = state.tx.send(PlatformEvent::TrayRescan);
+                        wake_egui(&state.egui_ctx);
                     }
                     ID_TRAY_QUIT => {
                         let mh = state.main_hwnd.load(Ordering::Relaxed);
@@ -357,6 +423,7 @@ unsafe extern "system" fn wnd_proc(
                             );
                         }
                         let _ = state.tx.send(PlatformEvent::TrayQuit);
+                        wake_egui(&state.egui_ctx);
                     }
                     _ => {}
                 }
@@ -370,7 +437,9 @@ unsafe extern "system" fn wnd_proc(
             ) {
                 let state_ptr = get_window_user_data(hwnd);
                 if !state_ptr.is_null() {
-                    let _ = (&*state_ptr).tx.send(PlatformEvent::DeviceChanged);
+                    let state = &*state_ptr;
+                    let _ = state.tx.send(PlatformEvent::DeviceChanged);
+                    wake_egui(&state.egui_ctx);
                 }
             }
             LRESULT(1)
@@ -548,6 +617,35 @@ pub fn focus_existing_main_window() -> bool {
     false
 }
 
+const WM_NCLBUTTONDOWN: u32 = 0x00A1;
+const HTCAPTION: usize = 2;
+
+pub fn start_native_window_drag(title: &str) -> bool {
+    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(wide.as_ptr())) else {
+            return false;
+        };
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != std::process::id() {
+            return false;
+        }
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return false;
+        }
+        let lparam = LPARAM(
+            ((((pt.y as i16 as u16) as usize) << 16) | ((pt.x as i16 as u16) as usize)) as isize,
+        );
+        let _ = ReleaseCapture();
+        PostMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION), lparam).is_ok()
+    }
+}
+
 pub fn cursor_pos() -> Option<(i32, i32)> {
     unsafe {
         let mut pt = POINT::default();
@@ -599,17 +697,86 @@ pub fn clamp_to_monitor(
 }
 
 unsafe fn toggle_main_visibility(state: &PlatformState) {
-    let mh = state.main_hwnd.load(Ordering::Relaxed);
-    if mh != 0 {
-        let hwnd = HWND(mh as *mut core::ffi::c_void);
-        if IsWindowVisible(hwnd).as_bool() {
-            let _ = state.tx.send(PlatformEvent::TrayHide);
-        } else {
-            set_window_visible(mh, true);
-            let _ = state.tx.send(PlatformEvent::TrayShow);
-        }
-    } else {
+    if state.tray_hidden.load(Ordering::Relaxed) {
         let _ = state.tx.send(PlatformEvent::TrayShow);
+    } else {
+        let _ = state.tx.send(PlatformEvent::TrayHide);
+    }
+    wake_egui(&state.egui_ctx);
+}
+
+unsafe fn apply_tray_hidden(
+    hwnd: isize,
+    hidden: bool,
+    always_on_top: bool,
+    tray_hidden: &AtomicBool,
+    saved_rect: &Mutex<Option<(i32, i32)>>,
+) {
+    if hwnd == 0 {
+        tray_hidden.store(hidden, Ordering::Relaxed);
+        return;
+    }
+    let h = HWND(hwnd as *mut core::ffi::c_void);
+    if hidden {
+        if !tray_hidden.load(Ordering::Relaxed) {
+            let mut rc = RECT::default();
+            if GetWindowRect(h, &mut rc).is_ok() && rc.left > -10000 && rc.top > -10000 {
+                if let Ok(mut guard) = saved_rect.lock() {
+                    *guard = Some((rc.left, rc.top));
+                }
+            }
+        }
+        let _ = ShowWindow(h, SW_HIDE);
+        let ex_style = GetWindowLongW(h, GWL_EXSTYLE);
+        let add = (WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE).0 as i32;
+        let remove = WS_EX_APPWINDOW.0 as i32;
+        SetWindowLongW(h, GWL_EXSTYLE, (ex_style & !remove) | add);
+        let _ = SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA);
+        let _ = SetWindowPos(
+            h,
+            HWND_BOTTOM,
+            -16000,
+            -16000,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        // Keep WS_VISIBLE = true so winit/eframe continues processing hotkey repaints.
+        let _ = ShowWindow(h, SW_SHOWNA);
+        tray_hidden.store(true, Ordering::Relaxed);
+    } else {
+        let _ = ShowWindow(h, SW_HIDE);
+        let ex_style = GetWindowLongW(h, GWL_EXSTYLE);
+        let remove = (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_LAYERED).0 as i32;
+        let add = WS_EX_APPWINDOW.0 as i32;
+        SetWindowLongW(h, GWL_EXSTYLE, (ex_style & !remove) | add);
+        let insert_after = if always_on_top { HWND_TOPMOST } else { HWND_TOP };
+        let restored = saved_rect.lock().ok().and_then(|g| *g);
+        if let Some((x, y)) = restored {
+            let _ = SetWindowPos(
+                h,
+                insert_after,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_FRAMECHANGED,
+            );
+        } else {
+            let _ = SetWindowPos(
+                h,
+                insert_after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
+            );
+        }
+        let _ = ShowWindow(h, SW_RESTORE);
+        let _ = ShowWindow(h, SW_SHOW);
+        let _ = SetForegroundWindow(h);
+        tray_hidden.store(false, Ordering::Relaxed);
     }
 }
 
@@ -769,6 +936,7 @@ impl HttpApiServer {
     pub fn start(
         port: u16,
         tx: Sender<PlatformEvent>,
+        egui_ctx: Arc<Mutex<Option<egui::Context>>>,
         status: Arc<Mutex<StatusSnapshot>>,
     ) -> Result<Self, String> {
         let listener = TcpListener::bind(("127.0.0.1", port))
@@ -785,7 +953,7 @@ impl HttpApiServer {
                 while !stop_flag.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            handle_http_client(&mut stream, &tx, &status);
+                            handle_http_client(&mut stream, &tx, &egui_ctx, &status);
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(35));
@@ -816,6 +984,7 @@ impl Drop for HttpApiServer {
 fn handle_http_client(
     stream: &mut TcpStream,
     tx: &Sender<PlatformEvent>,
+    egui_ctx: &Arc<Mutex<Option<egui::Context>>>,
     status: &Arc<Mutex<StatusSnapshot>>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
@@ -912,6 +1081,7 @@ fn handle_http_client(
                     steps,
                 }),
             }));
+            wake_egui(egui_ctx);
             ("200 OK", "{\"ok\":true}".to_string())
         } else {
             ("404 Not Found", "{\"error\":\"unknown route\"}".to_string())
